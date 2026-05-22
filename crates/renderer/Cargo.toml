@@ -1,0 +1,21 @@
+[package]
+name = "renderer"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "renderer"
+crate-type = ["rlib"]
+
+[dependencies]
+anyhow = "1.0.102"
+cpal = "0.17.3"
+engine-core = { version = "0.1.0", path = "../core" }
+ringbuf = "0.4.8"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

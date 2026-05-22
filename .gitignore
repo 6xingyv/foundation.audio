@@ -1,0 +1,25 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Android
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/local.properties
+*.iml
+.idea/
+
+# OS specific
+.DS_Store
+Thumbs.db
+
+# ffmpeg
+/ffmpeg-src/
+/ffmpeg-android-build/
+
+# Any built binaries/libraries
+*.so
+*.dll
+*.dylib
+*.exe

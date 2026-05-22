@@ -1,0 +1,12 @@
+[workspace]
+members = [
+    "crates/types",
+    "crates/util",
+    "crates/queue",
+    "crates/source",
+    "crates/renderer",
+    "crates/engine",
+    "crates/jni-bridge",
+    "crates/cli-player",
+]
+resolver = "2"
