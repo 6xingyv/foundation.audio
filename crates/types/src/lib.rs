@@ -6,17 +6,6 @@ pub enum QueueItem {
     Fd(i32),
 }
 
-impl QueueItem {
-    pub fn is_path(&self) -> bool { matches!(self, QueueItem::Path(_)) }
-    pub fn is_fd(&self) -> bool { matches!(self, QueueItem::Fd(_)) }
-    pub fn as_path(&self) -> Option<&str> {
-        if let QueueItem::Path(p) = self { Some(p) } else { None }
-    }
-    pub fn as_fd(&self) -> Option<i32> {
-        if let QueueItem::Fd(fd) = self { Some(*fd) } else { None }
-    }
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct TrackMetadata {
     pub title: Option<String>,
@@ -54,15 +43,26 @@ pub enum PlayMode {
 }
 
 impl PlayMode {
-    pub fn from_i32(v: i32) -> Self {
-        match v {
-            1 => PlayMode::ListLoop,
-            2 => PlayMode::SingleLoop,
-            3 => PlayMode::Shuffle,
-            _ => PlayMode::None,
+    pub const fn as_i32(self) -> i32 {
+        self as i32
+    }
+}
+
+impl TryFrom<i32> for PlayMode {
+    type Error = ();
+
+    fn try_from(value: i32) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::None),
+            1 => Ok(Self::ListLoop),
+            2 => Ok(Self::SingleLoop),
+            3 => Ok(Self::Shuffle),
+            _ => Err(()),
         }
     }
 }
+
+pub const MAX_CROSSFADE_DURATION_MS: u32 = 60_000;
 
 #[derive(Debug, Clone)]
 pub struct PlaybackSettings {
@@ -108,5 +108,19 @@ impl SharedEngineState {
 }
 
 impl Default for SharedEngineState {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn play_mode_rejects_unknown_values() {
+        assert_eq!(PlayMode::try_from(3), Ok(PlayMode::Shuffle));
+        assert!(PlayMode::try_from(-1).is_err());
+        assert!(PlayMode::try_from(4).is_err());
+    }
 }

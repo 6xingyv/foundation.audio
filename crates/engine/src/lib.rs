@@ -14,7 +14,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
-use types::{PlayMode, PlaybackSettings, PlayerState, QueueItem, SharedEngineState, TrackMetadata};
+use types::{
+    MAX_CROSSFADE_DURATION_MS, PlayMode, PlaybackSettings, PlayerState, QueueItem,
+    SharedEngineState, TrackMetadata,
+};
 use util::fd_io::{close_fd, duplicate_fd};
 use util::log_i;
 
@@ -89,8 +92,12 @@ impl PlaybackEngine {
         self.settings.write().unwrap().play_mode = mode;
     }
 
-    pub fn set_crossfade_duration(&self, ms: u32) {
+    pub fn set_crossfade_duration(&self, ms: u32) -> bool {
+        if ms > MAX_CROSSFADE_DURATION_MS {
+            return false;
+        }
         self.settings.write().unwrap().crossfade_duration_ms = ms;
+        true
     }
 
     pub fn crossfade_duration_ms(&self) -> u32 {
@@ -109,8 +116,12 @@ impl PlaybackEngine {
         *self.state.read().unwrap()
     }
 
-    pub fn add_to_queue_path(&self, path: String) {
+    pub fn add_to_queue_path(&self, path: String) -> bool {
+        if path.trim().is_empty() {
+            return false;
+        }
         self.queue.lock().unwrap().add_path(path);
+        true
     }
 
     /// Ownership: engine dups the fd and stores the duped copy.
@@ -249,6 +260,9 @@ impl PlaybackEngine {
     }
 
     pub fn play_path(&self, path: String) -> bool {
+        if path.trim().is_empty() {
+            return false;
+        }
         self.clear_queue();
         self.queue.lock().unwrap().add_path(path.clone());
         self.queue.lock().unwrap().set_current_index(0);

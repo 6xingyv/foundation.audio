@@ -1,68 +1,70 @@
 package com.mocharealm.foundation.audio
 
+import android.content.Context
+
+/** Process-wide entry point for the native playback engine. */
 object AudioEngine {
     init {
         System.loadLibrary("jni_bridge")
     }
 
-    /**
-     * Initialize the audio engine. Should be called before any other methods.
-     */
-    external fun init()
+    /** Initialize Android audio services. Safe to call more than once. */
+    external fun init(context: Context)
+
+    /** Replace the queue with [path] and begin playback. */
+    external fun play(path: String): Boolean
 
     /**
-     * Play an audio file from the given path.
-     * @param path The absolute path to the audio file.
+     * Replace the queue with an audio file descriptor and begin playback.
+     * The engine duplicates [fd]; the caller retains ownership of the original.
      */
-    external fun play(path: String)
+    external fun playFd(fd: Int): Boolean
 
-    /**
-     * Pause the current playback.
-     */
     external fun pause()
-
-    /**
-     * Resume the current playback if it's paused.
-     */
     external fun resume()
 
-    /**
-     * Stop the current playback and clear the current track state.
-     */
+    /** Stop playback without clearing the pending queue. */
     external fun stop()
 
-    /**
-     * Add an audio file to the playback queue.
-     * @param path The absolute path to the audio file.
-     */
-    external fun addToQueue(path: String)
+    /** Add a path to the end of the queue. */
+    external fun addToQueue(path: String): Boolean
 
     /**
-     * Clear all pending items in the playback queue.
+     * Add a file descriptor to the queue. The engine duplicates [fd]; the
+     * caller may close the original after this method returns.
      */
+    external fun addToQueueFd(fd: Int): Boolean
+
+    /** Clear all queued items. The current track continues until stopped. */
     external fun clearQueue()
 
-    /**
-     * Set the crossfade duration in milliseconds between tracks.
-     * @param durationMs the duration in ms.
-     */
-    external fun setCrossfadeDuration(durationMs: Int)
+    /** Select and play a zero-based queue item. */
+    external fun setQueueIndex(index: Int): Boolean
 
-    /**
-     * Set the play mode for the queue.
-     * @param mode 1: ListLoop, 2: SingleLoop, 3: Shuffle, other: None
-     */
-    external fun setPlayMode(mode: Int)
+    /** Current zero-based queue item, or `-1` when no item is selected. */
+    external fun getQueueIndex(): Int
 
-    /**
-     * Get the metadata of the currently playing track.
-     * @return TrackMetadata object or null if none is playing.
-     */
+    /** Seek to an absolute position. Positions beyond the duration are clamped. */
+    external fun seekTo(positionMs: Long): Boolean
+
+    external fun skipToNext(): Boolean
+    external fun skipToPrevious(): Boolean
+
+    /** Configure crossfade duration; valid values are 0..60,000 ms. */
+    external fun setCrossfadeDuration(durationMs: Int): Boolean
+
+    external fun setAnalysisEnabled(enabled: Boolean)
+    external fun setReplayGainEnabled(enabled: Boolean)
+
+    /** Prefer this typed overload in application code. */
+    fun setPlayMode(mode: PlayMode) = setPlayMode(mode.nativeValue)
+
+    /** Native compatibility entry point. Unknown values are rejected. */
+    external fun setPlayMode(mode: Int): Boolean
+
     external fun getMetadata(): TrackMetadata?
-
-    /**
-     * Get the current playback status.
-     * @return PlaybackStatus object or null if there is no active output.
-     */
     external fun getPlaybackStatus(): PlaybackStatus?
+
+    /** Read tags and optional embedded cover art without starting playback. */
+    external fun extractMetadataFd(fd: Int, tags: MutableMap<String, String>): ByteArray?
 }

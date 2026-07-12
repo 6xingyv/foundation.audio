@@ -3,6 +3,7 @@
 use jni::JNIEnv;
 use jni::objects::{JClass, JObject};
 use jni::sys::{jbyteArray, jint, jobject};
+use types::PlayerState;
 use util::fd_io::FdFormatHandle;
 
 use crate::engine;
@@ -62,6 +63,9 @@ pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_getPlayb
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jobject {
+    if engine().state() == PlayerState::Stopped {
+        return std::ptr::null_mut();
+    }
     let state = engine().shared_state();
     let sr = state.sample_rate.load(std::sync::atomic::Ordering::Relaxed);
     let frame = state
