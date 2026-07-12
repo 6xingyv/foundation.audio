@@ -1,169 +1,273 @@
-use types::{PlayMode, QueueItem};
 use rand::seq::SliceRandom;
+use types::{PlayMode, QueueItem};
 
+/// Playback queue with deterministic peek/advance semantics.
+///
+/// In shuffle mode `peek_next` may prepare the next shuffle cycle, but it never
+/// changes the selected item. A following `next` is therefore guaranteed to
+/// return the item that was peeked.
+#[derive(Debug)]
 pub struct Queue {
-    pub items: Vec<QueueItem>,
-    pub current_index: Option<usize>,
+    items: Vec<QueueItem>,
+    current_index: Option<usize>,
     shuffle_order: Vec<usize>,
+    shuffle_cursor: usize,
 }
 
 impl Queue {
     pub fn new() -> Self {
-        Self { items: Vec::new(), current_index: None, shuffle_order: Vec::new() }
+        Self {
+            items: Vec::new(),
+            current_index: None,
+            shuffle_order: Vec::new(),
+            shuffle_cursor: 0,
+        }
     }
 
-    pub fn add(&mut self, item: QueueItem) { self.items.push(item); }
-    pub fn add_path(&mut self, p: String) { self.items.push(QueueItem::Path(p)); }
-    pub fn add_fd(&mut self, fd: i32) { self.items.push(QueueItem::Fd(fd)); }
+    pub fn add(&mut self, item: QueueItem) {
+        self.items.push(item);
+        self.invalidate_shuffle();
+    }
 
-    pub fn clear(&mut self) {
-        self.items.clear();
+    pub fn add_path(&mut self, path: String) {
+        self.add(QueueItem::Path(path));
+    }
+
+    pub fn add_fd(&mut self, fd: i32) {
+        self.add(QueueItem::Fd(fd));
+    }
+
+    /// Removes every item and returns them so resource-owning callers can
+    /// release raw descriptors at their API boundary.
+    pub fn drain(&mut self) -> Vec<QueueItem> {
         self.current_index = None;
-        self.shuffle_order.clear();
+        self.invalidate_shuffle();
+        std::mem::take(&mut self.items)
     }
 
-    pub fn len(&self) -> usize { self.items.len() }
-    pub fn is_empty(&self) -> bool { self.items.is_empty() }
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn current_index(&self) -> Option<usize> {
+        self.current_index
+    }
 
     pub fn current(&self) -> Option<&QueueItem> {
-        self.current_index.and_then(|i| self.items.get(i))
+        self.current_index.and_then(|index| self.items.get(index))
     }
 
-    pub fn set_current_index(&mut self, index: usize) {
-        if index < self.items.len() {
-            self.current_index = Some(index);
-            self.shuffle_order.clear();
+    pub fn get(&self, index: usize) -> Option<&QueueItem> {
+        self.items.get(index)
+    }
+
+    pub fn set_current_index(&mut self, index: usize) -> bool {
+        if index >= self.items.len() {
+            return false;
         }
+        self.current_index = Some(index);
+        self.invalidate_shuffle();
+        true
+    }
+
+    pub fn restore_current_index(&mut self, index: Option<usize>) {
+        self.current_index = index.filter(|&value| value < self.items.len());
+        self.invalidate_shuffle();
     }
 
     pub fn next(&mut self, mode: PlayMode) -> Option<QueueItem> {
-        if self.items.is_empty() { return None; }
-
-        if let Some(idx) = self.current_index {
-            return match mode {
-                PlayMode::SingleLoop => Some(self.items[idx].clone()),
-                PlayMode::Shuffle => {
-                    self.ensure_shuffle(idx);
-                    let pos = self.shuffle_order.iter().position(|&i| i == idx)?;
-                    let next_pos = pos + 1;
-                    if next_pos < self.shuffle_order.len() {
-                        let next_idx = self.shuffle_order[next_pos];
-                        self.current_index = Some(next_idx);
-                        Some(self.items[next_idx].clone())
-                    } else {
-                        self.regenerate_shuffle_order(usize::MAX);
-                        let next_idx = self.shuffle_order[0];
-                        self.current_index = Some(next_idx);
-                        Some(self.items[next_idx].clone())
-                    }
-                }
-                PlayMode::ListLoop => {
-                    let n = (idx + 1) % self.items.len();
-                    self.current_index = Some(n);
-                    Some(self.items[n].clone())
-                }
-                PlayMode::None => {
-                    let n = idx + 1;
-                    if n < self.items.len() {
-                        self.current_index = Some(n);
-                        Some(self.items[n].clone())
-                    } else {
-                        None
-                    }
-                }
-            };
-        }
-
-        let first = if mode == PlayMode::Shuffle {
-            self.regenerate_shuffle_order(usize::MAX);
-            self.shuffle_order[0]
-        } else { 0 };
-        self.current_index = Some(first);
-        Some(self.items[first].clone())
+        let target = self.next_index(mode)?;
+        self.commit_index(target, mode);
+        self.items.get(target).cloned()
     }
 
     pub fn previous(&mut self, mode: PlayMode) -> Option<QueueItem> {
-        if self.items.is_empty() { return None; }
-
-        if let Some(idx) = self.current_index {
-            return match mode {
-                PlayMode::SingleLoop => Some(self.items[idx].clone()),
-                PlayMode::Shuffle => {
-                    self.ensure_shuffle(idx);
-                    let pos = self.shuffle_order.iter().position(|&i| i == idx)?;
-                    let prev_pos = if pos > 0 { pos - 1 } else { self.shuffle_order.len() - 1 };
-                    let prev_idx = self.shuffle_order[prev_pos];
-                    self.current_index = Some(prev_idx);
-                    Some(self.items[prev_idx].clone())
-                }
-                PlayMode::ListLoop => {
-                    let p = if idx == 0 { self.items.len() - 1 } else { idx - 1 };
-                    self.current_index = Some(p);
-                    Some(self.items[p].clone())
-                }
-                PlayMode::None => {
-                    let p = if idx > 0 { idx - 1 } else { 0 };
-                    self.current_index = Some(p);
-                    Some(self.items[p].clone())
-                }
-            };
+        if self.items.is_empty() {
+            return None;
         }
 
-        self.current_index = Some(0);
-        Some(self.items[0].clone())
-    }
-
-    /// Peek at the next track without advancing. Mutable because shuffle may need to prime.
-    pub fn peek_next(&mut self, mode: PlayMode) -> Option<QueueItem> {
-        if self.items.is_empty() { return None; }
-
-        if let Some(idx) = self.current_index {
-            return match mode {
-                PlayMode::SingleLoop => Some(self.items[idx].clone()),
+        let target = match self.current_index {
+            None => 0,
+            Some(index) => match mode {
+                PlayMode::SingleLoop => index,
                 PlayMode::Shuffle => {
-                    self.ensure_shuffle(idx);
-                    let pos = self.shuffle_order.iter().position(|&i| i == idx)?;
-                    let next_pos = pos + 1;
-                    let target = if next_pos < self.shuffle_order.len() {
-                        self.shuffle_order[next_pos]
+                    self.ensure_shuffle(index);
+                    if self.shuffle_cursor == 0 {
+                        *self.shuffle_order.last()?
                     } else {
-                        self.shuffle_order[0]
-                    };
-                    Some(self.items[target].clone())
+                        self.shuffle_order[self.shuffle_cursor - 1]
+                    }
                 }
                 PlayMode::ListLoop => {
-                    let n = (idx + 1) % self.items.len();
-                    Some(self.items[n].clone())
+                    if index == 0 {
+                        self.items.len() - 1
+                    } else {
+                        index - 1
+                    }
                 }
-                PlayMode::None => {
-                    let n = idx + 1;
-                    if n < self.items.len() { Some(self.items[n].clone()) } else { None }
-                }
-            };
-        }
+                PlayMode::None => index.checked_sub(1)?,
+            },
+        };
 
-        Some(self.items[0].clone())
+        self.commit_index(target, mode);
+        self.items.get(target).cloned()
     }
 
-    fn ensure_shuffle(&mut self, idx: usize) {
-        if self.shuffle_order.is_empty() || self.shuffle_order.len() != self.items.len() {
-            self.regenerate_shuffle_order(idx);
+    /// Returns the next track without changing the selected queue index.
+    pub fn peek_next(&mut self, mode: PlayMode) -> Option<QueueItem> {
+        let target = self.next_index(mode)?;
+        self.items.get(target).cloned()
+    }
+
+    fn next_index(&mut self, mode: PlayMode) -> Option<usize> {
+        if self.items.is_empty() {
+            return None;
+        }
+
+        let Some(index) = self.current_index else {
+            return Some(if mode == PlayMode::Shuffle {
+                self.prepare_initial_shuffle();
+                self.shuffle_order[0]
+            } else {
+                0
+            });
+        };
+
+        match mode {
+            PlayMode::SingleLoop => Some(index),
+            PlayMode::Shuffle => {
+                self.ensure_shuffle(index);
+                if self.items.len() == 1 {
+                    return Some(index);
+                }
+                if self.shuffle_cursor + 1 >= self.shuffle_order.len() {
+                    self.prepare_next_shuffle_cycle(index);
+                }
+                self.shuffle_order.get(self.shuffle_cursor + 1).copied()
+            }
+            PlayMode::ListLoop => Some((index + 1) % self.items.len()),
+            PlayMode::None => self.items.get(index + 1).map(|_| index + 1),
         }
     }
 
-    fn regenerate_shuffle_order(&mut self, current_idx: usize) {
-        let mut rng = rand::rng();
+    fn commit_index(&mut self, index: usize, mode: PlayMode) {
+        self.current_index = Some(index);
+        if mode == PlayMode::Shuffle {
+            if let Some(position) = self.shuffle_order.iter().position(|&value| value == index) {
+                self.shuffle_cursor = position;
+            }
+        } else {
+            self.invalidate_shuffle();
+        }
+    }
+
+    fn ensure_shuffle(&mut self, current: usize) {
+        let valid = self.shuffle_order.len() == self.items.len()
+            && self.shuffle_order.get(self.shuffle_cursor) == Some(&current);
+        if !valid {
+            self.shuffle_order = (0..self.items.len()).filter(|&i| i != current).collect();
+            self.shuffle_order.shuffle(&mut rand::rng());
+            self.shuffle_order.insert(0, current);
+            self.shuffle_cursor = 0;
+        }
+    }
+
+    fn prepare_initial_shuffle(&mut self) {
+        self.shuffle_order = (0..self.items.len()).collect();
+        self.shuffle_order.shuffle(&mut rand::rng());
+        self.shuffle_cursor = 0;
+    }
+
+    fn prepare_next_shuffle_cycle(&mut self, current: usize) {
+        let mut remaining: Vec<_> = (0..self.items.len()).filter(|&i| i != current).collect();
+        remaining.shuffle(&mut rand::rng());
         self.shuffle_order.clear();
-        for i in 0..self.items.len() {
-            if i != current_idx { self.shuffle_order.push(i); }
-        }
-        self.shuffle_order.shuffle(&mut rng);
-        if current_idx != usize::MAX && current_idx < self.items.len() {
-            self.shuffle_order.insert(0, current_idx);
-        }
+        self.shuffle_order.push(current);
+        self.shuffle_order.extend(remaining);
+        self.shuffle_cursor = 0;
+    }
+
+    fn invalidate_shuffle(&mut self) {
+        self.shuffle_order.clear();
+        self.shuffle_cursor = 0;
     }
 }
 
 impl Default for Queue {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn queue(size: usize) -> Queue {
+        let mut queue = Queue::new();
+        for index in 0..size {
+            queue.add_path(index.to_string());
+        }
+        queue
+    }
+
+    fn path(item: QueueItem) -> String {
+        match item {
+            QueueItem::Path(path) => path,
+            QueueItem::Fd(_) => panic!("expected a path"),
+        }
+    }
+
+    #[test]
+    fn none_mode_stops_at_both_ends() {
+        let mut queue = queue(2);
+        assert!(queue.set_current_index(0));
+        assert!(queue.previous(PlayMode::None).is_none());
+        assert_eq!(queue.current_index(), Some(0));
+        assert_eq!(path(queue.next(PlayMode::None).unwrap()), "1");
+        assert!(queue.next(PlayMode::None).is_none());
+        assert_eq!(queue.current_index(), Some(1));
+    }
+
+    #[test]
+    fn list_loop_wraps() {
+        let mut queue = queue(2);
+        queue.set_current_index(1);
+        assert_eq!(path(queue.next(PlayMode::ListLoop).unwrap()), "0");
+        assert_eq!(path(queue.previous(PlayMode::ListLoop).unwrap()), "1");
+    }
+
+    #[test]
+    fn shuffle_peek_matches_advance_across_many_cycles() {
+        let mut queue = queue(5);
+        queue.set_current_index(0);
+        for _ in 0..30 {
+            let peeked = path(queue.peek_next(PlayMode::Shuffle).unwrap());
+            let advanced = path(queue.next(PlayMode::Shuffle).unwrap());
+            assert_eq!(peeked, advanced);
+        }
+    }
+
+    #[test]
+    fn shuffle_does_not_repeat_at_cycle_boundary() {
+        let mut queue = queue(4);
+        queue.set_current_index(0);
+        for _ in 0..20 {
+            let before = queue.current_index().unwrap();
+            queue.next(PlayMode::Shuffle).unwrap();
+            assert_ne!(queue.current_index().unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn invalid_selection_preserves_current_item() {
+        let mut queue = queue(2);
+        queue.set_current_index(1);
+        assert!(!queue.set_current_index(9));
+        assert_eq!(queue.current_index(), Some(1));
+    }
 }
