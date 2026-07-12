@@ -200,13 +200,17 @@ impl FdFormatHandle {
     }
 }
 
-unsafe fn free_avio(avio_ctx: *mut AVIOContext) {
+fn free_avio(avio_ctx: *mut AVIOContext) {
     if avio_ctx.is_null() {
         return;
     }
-    av_freep(&mut (*avio_ctx).buffer as *mut _ as *mut std::ffi::c_void);
-    let mut c = avio_ctx;
-    avio_context_free(&mut c);
+    // SAFETY: avio_ctx came from avio_alloc_context and is still exclusively
+    // owned here. FFmpeg accepts and nulls both allocation pointers.
+    unsafe {
+        av_freep(&mut (*avio_ctx).buffer as *mut _ as *mut std::ffi::c_void);
+        let mut context = avio_ctx;
+        avio_context_free(&mut context);
+    }
 }
 
 impl Drop for FdFormatHandle {

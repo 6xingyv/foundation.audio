@@ -6,7 +6,7 @@
 //! or ffmpeg.
 
 use queue::Queue;
-use renderer::{AudioOutput, CrossfadeRecipe, Renderer, ReplayGainRecipe};
+use renderer::{AudioOutput, Renderer, ReplayGainRecipe};
 use ringbuf::HeapRb;
 use ringbuf::traits::{Consumer, Split};
 use source::AudioSource;
@@ -168,10 +168,13 @@ impl PlaybackEngine {
             (queue.current_index(), queue.next(mode))
         };
         match item {
-            Some(item) if self.start_playback(item) => true,
-            Some(_) => {
-                self.queue.lock().unwrap().restore_current_index(previous);
-                false
+            Some(item) => {
+                if self.start_playback(item) {
+                    true
+                } else {
+                    self.queue.lock().unwrap().restore_current_index(previous);
+                    false
+                }
             }
             None => false,
         }
@@ -184,10 +187,13 @@ impl PlaybackEngine {
             (queue.current_index(), queue.previous(mode))
         };
         match item {
-            Some(item) if self.start_playback(item) => true,
-            Some(_) => {
-                self.queue.lock().unwrap().restore_current_index(previous);
-                false
+            Some(item) => {
+                if self.start_playback(item) {
+                    true
+                } else {
+                    self.queue.lock().unwrap().restore_current_index(previous);
+                    false
+                }
             }
             None => false,
         }
@@ -410,7 +416,7 @@ impl PlaybackEngine {
                         r.is_paused,
                         r.lead_consumer
                             .as_ref()
-                            .map(Consumer::is_empty)
+                            .map(|consumer| consumer.is_empty())
                             .unwrap_or(true),
                     )
                 };
@@ -489,10 +495,11 @@ impl PlaybackEngine {
             (queue.current_index(), queue.next(mode))
         };
         match next {
-            Some(item) if self.start_playback(item) => {}
-            Some(_) => {
-                self.queue.lock().unwrap().restore_current_index(previous);
-                self.stop();
+            Some(item) => {
+                if !self.start_playback(item) {
+                    self.queue.lock().unwrap().restore_current_index(previous);
+                    self.stop();
+                }
             }
             None => {
                 self.stop();

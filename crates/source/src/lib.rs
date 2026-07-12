@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use types::TrackMetadata;
 use util::fd_io::FdFormatHandle;
-use util::{log_d, log_e, log_i, log_w};
+use util::{log_e, log_i, log_w};
 
 const TAG: &str = "mf-source";
 
@@ -26,7 +26,7 @@ pub struct AudioSource {
     resampler: Option<ResamplerContext>,
     target_sample_rate: u32,
     target_channels: u16,
-    fd_handle: Option<FdFormatHandle>,
+    _fd_handle: Option<FdFormatHandle>,
 }
 
 // SAFETY: all FFmpeg contexts are exclusively owned by AudioSource and are
@@ -46,7 +46,7 @@ impl AudioSource {
                 resampler: None,
                 target_sample_rate: metadata.sample_rate,
                 target_channels: metadata.channels,
-                fd_handle: None,
+                _fd_handle: None,
             },
             metadata,
         ))
@@ -64,7 +64,7 @@ impl AudioSource {
                 resampler: None,
                 target_sample_rate: metadata.sample_rate,
                 target_channels: metadata.channels,
-                fd_handle: Some(handle),
+                _fd_handle: Some(handle),
             },
             metadata,
         ))
