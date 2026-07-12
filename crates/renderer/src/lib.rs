@@ -1,13 +1,22 @@
-use ringbuf::traits::Consumer;
-use ringbuf::HeapCons;
-use std::sync::{Arc, Mutex};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{Stream, StreamConfig, SampleFormat};
+use cpal::{SampleFormat, Stream, StreamConfig};
+use ringbuf::HeapCons;
+use ringbuf::traits::Consumer;
+use std::sync::{Arc, Mutex};
 
 pub trait AudioRecipe: Send {
-    fn process(&mut self, buffer: &mut [f32], current_frame: u64, channels: u16);
-    fn take_follow_consumer(&mut self) -> Option<HeapCons<f32>> { None }
-    fn is_crossfade(&self) -> bool { false }
+    /// Processes a hardware buffer and returns how many samples the recipe
+    /// supplied independently of the lead track.
+    fn process(&mut self, buffer: &mut [f32], current_frame: u64, channels: u16) -> usize;
+    fn take_follow_consumer(&mut self) -> Option<HeapCons<f32>> {
+        None
+    }
+    fn is_crossfade(&self) -> bool {
+        false
+    }
+    fn follow_frames_consumed(&self) -> u64 {
+        0
+    }
 }
 
 pub struct ReplayGainRecipe {
@@ -16,7 +25,11 @@ pub struct ReplayGainRecipe {
 
 impl ReplayGainRecipe {
     pub fn new(gain_db: f32) -> Self {
-        // convert dB to linear scale: 10^(dB/20)
+        let gain_db = if gain_db.is_finite() {
+            gain_db.clamp(-60.0, 24.0)
+        } else {
+            0.0
+        };
         Self {
             scale: 10.0_f32.powf(gain_db / 20.0),
         }
@@ -24,10 +37,11 @@ impl ReplayGainRecipe {
 }
 
 impl AudioRecipe for ReplayGainRecipe {
-    fn process(&mut self, buffer: &mut [f32], _current_frame: u64, _channels: u16) {
+    fn process(&mut self, buffer: &mut [f32], _current_frame: u64, _channels: u16) -> usize {
         for sample in buffer.iter_mut() {
             *sample *= self.scale;
         }
+        0
     }
 }
 
@@ -36,37 +50,58 @@ pub struct CrossfadeRecipe {
     pub duration_frames: u64,
     pub follow_consumer: Option<HeapCons<f32>>,
     pub scratch_buffer: Vec<f32>,
+    follow_scale: f32,
+    follow_frames_consumed: u64,
 }
 
 impl CrossfadeRecipe {
     pub fn new(start_frame: u64, duration_frames: u64, follow_consumer: HeapCons<f32>) -> Self {
+        Self::with_follow_gain(start_frame, duration_frames, follow_consumer, None)
+    }
+
+    pub fn with_follow_gain(
+        start_frame: u64,
+        duration_frames: u64,
+        follow_consumer: HeapCons<f32>,
+        follow_gain_db: Option<f32>,
+    ) -> Self {
+        let follow_scale = ReplayGainRecipe::new(follow_gain_db.unwrap_or(0.0)).scale;
         Self {
             start_frame,
-            duration_frames,
+            duration_frames: duration_frames.max(1),
             follow_consumer: Some(follow_consumer),
             scratch_buffer: Vec::with_capacity(4096),
+            follow_scale,
+            follow_frames_consumed: 0,
         }
     }
 }
 
 impl AudioRecipe for CrossfadeRecipe {
-    fn process(&mut self, buffer: &mut [f32], current_frame: u64, channels: u16) {
+    fn process(&mut self, buffer: &mut [f32], current_frame: u64, channels: u16) -> usize {
+        let channels = channels.max(1) as usize;
         let len = buffer.len();
         if self.scratch_buffer.len() < len {
             self.scratch_buffer.resize(len, 0.0);
         }
 
-
         self.scratch_buffer.fill(0.0);
+        let start_sample = self
+            .start_frame
+            .saturating_sub(current_frame)
+            .saturating_mul(channels as u64)
+            .min(len as u64) as usize;
         let follow_read = if let Some(cons) = &mut self.follow_consumer {
-            cons.pop_slice(&mut self.scratch_buffer[..len])
+            cons.pop_slice(&mut self.scratch_buffer[start_sample..len])
         } else {
             0
         };
-        
+
+        self.follow_frames_consumed += (follow_read / channels) as u64;
+
         for i in 0..len {
-            let frame_idx = current_frame + (i / channels as usize) as u64;
-            
+            let frame_idx = current_frame + (i / channels) as u64;
+
             let fade_factor = if frame_idx < self.start_frame {
                 0.0
             } else if frame_idx >= self.start_frame + self.duration_frames {
@@ -80,9 +115,19 @@ impl AudioRecipe for CrossfadeRecipe {
 
             // Apply gains. If follow_read < i, follow_buffer[i] is 0.0 (from fill)
             let lead_part = buffer[i] * lead_gain;
-            let follow_part = if i < follow_read { self.scratch_buffer[i] * follow_gain } else { 0.0 };
-            
+            let follow_part = if i >= start_sample && i < start_sample + follow_read {
+                self.scratch_buffer[i] * self.follow_scale * follow_gain
+            } else {
+                0.0
+            };
+
             buffer[i] = lead_part + follow_part;
+        }
+
+        if follow_read == 0 {
+            0
+        } else {
+            start_sample + follow_read
         }
     }
 
@@ -92,6 +137,10 @@ impl AudioRecipe for CrossfadeRecipe {
 
     fn is_crossfade(&self) -> bool {
         true
+    }
+
+    fn follow_frames_consumed(&self) -> u64 {
+        self.follow_frames_consumed
     }
 }
 
@@ -109,7 +158,7 @@ impl Renderer {
             lead_consumer: None,
             recipe_chain: Vec::new(),
             current_frame: 0,
-            channels,
+            channels: channels.max(1),
             is_paused: false,
         }
     }
@@ -121,25 +170,21 @@ impl Renderer {
             return;
         }
 
-        // Always try to read from lead_consumer first
         let read_len = if let Some(consumer) = &mut self.lead_consumer {
             consumer.pop_slice(output_buffer)
         } else {
             0
         };
 
-        // Even if lead_consumer is empty, we might have recipes (like Crossfade) 
-        // that provide audio from other sources into the output_buffer.
-        // We use the full output_buffer size for recipes if the lead is silent.
-        let process_len = if read_len > 0 { read_len } else { output_buffer.len() };
-        let active_slice = &mut output_buffer[..process_len];
-
+        let mut supplied_len = 0;
         for recipe in &mut self.recipe_chain {
-            recipe.process(active_slice, self.current_frame, self.channels);
+            supplied_len =
+                supplied_len.max(recipe.process(output_buffer, self.current_frame, self.channels));
         }
-        
-        // Advance current frame by the number of frames we processed
-        self.current_frame += (process_len / self.channels as usize) as u64;
+
+        let channels = self.channels as usize;
+        let rendered_len = read_len.max(supplied_len) / channels * channels;
+        self.current_frame += (rendered_len / channels) as u64;
     }
 }
 
@@ -153,14 +198,23 @@ pub struct AudioOutput {
 impl AudioOutput {
     pub fn new(preferred_sample_rate: Option<u32>) -> Result<Self, anyhow::Error> {
         let host = cpal::default_host();
-        let device = host.default_output_device().ok_or_else(|| anyhow::anyhow!("No output device available"))?;
-        
+        let device = host
+            .default_output_device()
+            .ok_or_else(|| anyhow::anyhow!("No output device available"))?;
+
         let config = if let Some(pref_rate) = preferred_sample_rate {
-            let mut configs: Vec<_> = device.supported_output_configs()?.collect();
+            let mut configs: Vec<_> = device
+                .supported_output_configs()?
+                .filter(|config| {
+                    matches!(
+                        config.sample_format(),
+                        SampleFormat::F32 | SampleFormat::I16
+                    )
+                })
+                .collect();
 
             configs.sort_by(|a, b| {
                 let score_fmt = |fmt: SampleFormat| match fmt {
-                    SampleFormat::F64 => 3,
                     SampleFormat::F32 => 2,
                     SampleFormat::I16 => 1,
                     _ => 0,
@@ -170,7 +224,16 @@ impl AudioOutput {
                     return cmp_fmt;
                 }
 
-                let cmp_ch = b.channels().cmp(&a.channels());
+                let channel_score = |channels: u16| {
+                    if channels == 2 {
+                        2
+                    } else if channels == 1 {
+                        1
+                    } else {
+                        0
+                    }
+                };
+                let cmp_ch = channel_score(b.channels()).cmp(&channel_score(a.channels()));
                 if cmp_ch != std::cmp::Ordering::Equal {
                     return cmp_ch;
                 }
@@ -178,13 +241,13 @@ impl AudioOutput {
                 b.max_sample_rate().cmp(&a.max_sample_rate())
             });
 
-            let best = configs.into_iter().find(|c| {
-                pref_rate >= c.min_sample_rate() && pref_rate <= c.max_sample_rate()
-            });
+            let best = configs
+                .into_iter()
+                .find(|c| pref_rate >= c.min_sample_rate() && pref_rate <= c.max_sample_rate());
 
             match best {
                 Some(c) => c.with_sample_rate(pref_rate),
-                None => device.default_output_config()?
+                None => device.default_output_config()?,
             }
         } else {
             device.default_output_config()?
@@ -200,25 +263,25 @@ impl AudioOutput {
         let stream_config: StreamConfig = config.clone().into();
 
         let stream = match format {
-            SampleFormat::F32 => {
-                device.build_output_stream(
-                    &stream_config,
-                    move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                        if let Ok(mut rnd) = renderer_clone.lock() {
-                            rnd.process_output(data);
-                        } else {
-                            data.fill(0.0);
-                        }
-                    },
-                    |err| eprintln!("An error occurred on the audio stream: {}", err),
-                    None,
-                )?
-            }
+            SampleFormat::F32 => device.build_output_stream(
+                &stream_config,
+                move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                    if let Ok(mut rnd) = renderer_clone.lock() {
+                        rnd.process_output(data);
+                    } else {
+                        data.fill(0.0);
+                    }
+                },
+                |err| eprintln!("An error occurred on the audio stream: {}", err),
+                None,
+            )?,
             SampleFormat::I16 => {
+                let mut f32_buf = Vec::new();
                 device.build_output_stream(
                     &stream_config,
                     move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
-                        let mut f32_buf = vec![0.0; data.len()];
+                        f32_buf.resize(data.len(), 0.0);
+                        f32_buf.fill(0.0);
                         if let Ok(mut rnd) = renderer_clone.lock() {
                             rnd.process_output(&mut f32_buf);
                         }
@@ -241,5 +304,49 @@ impl AudioOutput {
             channels,
             _stream: stream,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ringbuf::HeapRb;
+    use ringbuf::traits::{Producer, Split};
+
+    #[test]
+    fn underrun_does_not_advance_timeline() {
+        let (_producer, consumer) = HeapRb::<f32>::new(8).split();
+        let mut renderer = Renderer::new(2);
+        renderer.lead_consumer = Some(consumer);
+        renderer.process_output(&mut [0.0; 8]);
+        assert_eq!(renderer.current_frame, 0);
+    }
+
+    #[test]
+    fn timeline_advances_only_for_rendered_frames() {
+        let (mut producer, consumer) = HeapRb::<f32>::new(8).split();
+        producer.push_slice(&[1.0, 1.0, 1.0, 1.0]);
+        let mut renderer = Renderer::new(2);
+        renderer.lead_consumer = Some(consumer);
+        renderer.process_output(&mut [0.0; 8]);
+        assert_eq!(renderer.current_frame, 2);
+    }
+
+    #[test]
+    fn replay_gain_rejects_non_finite_values() {
+        let mut recipe = ReplayGainRecipe::new(f32::NAN);
+        let mut samples = [0.5];
+        recipe.process(&mut samples, 0, 2);
+        assert_eq!(samples[0], 0.5);
+    }
+
+    #[test]
+    fn crossfade_counts_follow_frames() {
+        let (mut producer, consumer) = HeapRb::<f32>::new(8).split();
+        producer.push_slice(&[1.0; 8]);
+        let mut recipe = CrossfadeRecipe::new(0, 4, consumer);
+        let mut output = [1.0; 8];
+        assert_eq!(recipe.process(&mut output, 0, 2), 8);
+        assert_eq!(recipe.follow_frames_consumed(), 4);
     }
 }
