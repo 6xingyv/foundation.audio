@@ -11,7 +11,7 @@ use ringbuf::HeapRb;
 use ringbuf::traits::Split;
 use source::AudioSource;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::thread;
 use std::time::Duration;
 use types::{
@@ -34,12 +34,12 @@ pub struct PlaybackEngine {
     pub(crate) current_session: Mutex<Option<Arc<TrackSession>>>,
     pub(crate) shared_state: Arc<SharedEngineState>,
     pub(crate) state: RwLock<PlayerState>,
-    self_weak: Mutex<Option<std::sync::Weak<PlaybackEngine>>>,
+    self_weak: Weak<PlaybackEngine>,
 }
 
 impl PlaybackEngine {
     pub fn new() -> Arc<Self> {
-        let engine = Arc::new(Self {
+        Arc::new_cyclic(|self_weak| Self {
             output: Mutex::new(None),
             queue: Mutex::new(Queue::new()),
             settings: RwLock::new(PlaybackSettings::default()),
@@ -47,18 +47,13 @@ impl PlaybackEngine {
             current_session: Mutex::new(None),
             shared_state: Arc::new(SharedEngineState::new()),
             state: RwLock::new(PlayerState::Stopped),
-            self_weak: Mutex::new(None),
-        });
-        *engine.self_weak.lock().unwrap() = Some(Arc::downgrade(&engine));
-        engine
+            self_weak: self_weak.clone(),
+        })
     }
 
     fn arc_self(&self) -> Arc<PlaybackEngine> {
         self.self_weak
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|w| w.upgrade())
+            .upgrade()
             .expect("engine dropped while in use")
     }
 
@@ -487,6 +482,28 @@ impl PlaybackEngine {
             }
             None => {
                 self.stop();
+            }
+        }
+    }
+}
+
+impl Drop for PlaybackEngine {
+    fn drop(&mut self) {
+        if let Some(session) = self
+            .current_session
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            session.cancel();
+        }
+        let queue = self
+            .queue
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for item in queue.drain() {
+            if let QueueItem::Fd(fd) = item {
+                close_fd(fd);
             }
         }
     }
