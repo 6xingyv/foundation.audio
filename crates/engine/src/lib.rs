@@ -28,6 +28,8 @@ use orchestration::TrackSession;
 
 pub struct PlaybackEngine {
     output: Mutex<Option<AudioOutput>>,
+    /// Serializes user-initiated track changes with watcher/crossfade changes.
+    pub(crate) transition: Mutex<()>,
     pub(crate) queue: Mutex<Queue>,
     settings: RwLock<PlaybackSettings>,
     pub(crate) current_metadata: RwLock<Option<TrackMetadata>>,
@@ -41,6 +43,7 @@ impl PlaybackEngine {
     pub fn new() -> Arc<Self> {
         Arc::new_cyclic(|self_weak| Self {
             output: Mutex::new(None),
+            transition: Mutex::new(()),
             queue: Mutex::new(Queue::new()),
             settings: RwLock::new(PlaybackSettings::default()),
             current_metadata: RwLock::new(None),
@@ -124,6 +127,12 @@ impl PlaybackEngine {
     }
 
     pub fn clear_queue(&self) {
+        let _transition = self.transition.lock().unwrap();
+        self.stop_locked();
+        self.clear_queue_locked();
+    }
+
+    fn clear_queue_locked(&self) {
         let mut q = self.queue.lock().unwrap();
         for item in q.drain() {
             if let QueueItem::Fd(fd) = item {
@@ -133,6 +142,7 @@ impl PlaybackEngine {
     }
 
     pub fn set_queue_index(&self, index: usize) -> bool {
+        let _transition = self.transition.lock().unwrap();
         let (previous, item) = {
             let mut q = self.queue.lock().unwrap();
             let previous = q.current_index();
@@ -142,7 +152,7 @@ impl PlaybackEngine {
             q.set_current_index(index);
             (previous, item)
         };
-        if self.start_playback(item) {
+        if self.start_playback_locked(item) {
             true
         } else {
             self.queue.lock().unwrap().restore_current_index(previous);
@@ -151,6 +161,7 @@ impl PlaybackEngine {
     }
 
     pub fn skip_next(&self) -> bool {
+        let _transition = self.transition.lock().unwrap();
         let mode = self.play_mode();
         let (previous, item) = {
             let mut queue = self.queue.lock().unwrap();
@@ -158,7 +169,7 @@ impl PlaybackEngine {
         };
         match item {
             Some(item) => {
-                if self.start_playback(item) {
+                if self.start_playback_locked(item) {
                     true
                 } else {
                     self.queue.lock().unwrap().restore_current_index(previous);
@@ -170,6 +181,7 @@ impl PlaybackEngine {
     }
 
     pub fn skip_previous(&self) -> bool {
+        let _transition = self.transition.lock().unwrap();
         let mode = self.play_mode();
         let (previous, item) = {
             let mut queue = self.queue.lock().unwrap();
@@ -177,7 +189,7 @@ impl PlaybackEngine {
         };
         match item {
             Some(item) => {
-                if self.start_playback(item) {
+                if self.start_playback_locked(item) {
                     true
                 } else {
                     self.queue.lock().unwrap().restore_current_index(previous);
@@ -189,6 +201,7 @@ impl PlaybackEngine {
     }
 
     pub fn pause(&self) {
+        let _transition = self.transition.lock().unwrap();
         if !matches!(self.state(), PlayerState::Playing | PlayerState::Buffering) {
             return;
         }
@@ -203,6 +216,7 @@ impl PlaybackEngine {
     }
 
     pub fn resume(&self) {
+        let _transition = self.transition.lock().unwrap();
         if self.state() != PlayerState::Paused || self.current_session.lock().unwrap().is_none() {
             return;
         }
@@ -217,6 +231,11 @@ impl PlaybackEngine {
     }
 
     pub fn stop(&self) {
+        let _transition = self.transition.lock().unwrap();
+        self.stop_locked();
+    }
+
+    fn stop_locked(&self) {
         self.cancel_current_session();
         if let Some(out) = self.output.lock().unwrap().as_ref() {
             let renderer = out.renderer();
@@ -238,6 +257,7 @@ impl PlaybackEngine {
     /// Seek to absolute position in ms on the current track. Tears down
     /// and rebuilds the decoder thread.
     pub fn seek(&self, position_ms: u64) -> bool {
+        let _transition = self.transition.lock().unwrap();
         let item = match self.queue.lock().unwrap().current() {
             Some(it) => it.clone(),
             None => return false,
@@ -251,37 +271,41 @@ impl PlaybackEngine {
         } else {
             position_ms
         };
-        self.start_playback_at(item, position_ms)
+        self.start_playback_at_locked(item, position_ms)
     }
 
     pub fn play_path(&self, path: String) -> bool {
         if path.trim().is_empty() {
             return false;
         }
-        self.clear_queue();
+        let _transition = self.transition.lock().unwrap();
+        self.stop_locked();
+        self.clear_queue_locked();
         self.queue.lock().unwrap().add_path(path.clone());
         self.queue.lock().unwrap().set_current_index(0);
-        self.start_playback(QueueItem::Path(path))
+        self.start_playback_locked(QueueItem::Path(path))
     }
 
     pub fn play_fd(&self, fd: i32) -> bool {
         let Ok(duped) = duplicate_fd(fd) else {
             return false;
         };
-        self.clear_queue();
+        let _transition = self.transition.lock().unwrap();
+        self.stop_locked();
+        self.clear_queue_locked();
         {
             let mut q = self.queue.lock().unwrap();
             q.add_fd(duped);
             q.set_current_index(0);
         }
-        self.start_playback(QueueItem::Fd(duped))
+        self.start_playback_locked(QueueItem::Fd(duped))
     }
 
-    fn start_playback(&self, item: QueueItem) -> bool {
-        self.start_playback_at(item, 0)
+    fn start_playback_locked(&self, item: QueueItem) -> bool {
+        self.start_playback_at_locked(item, 0)
     }
 
-    fn start_playback_at(&self, item: QueueItem, seek_ms: u64) -> bool {
+    fn start_playback_at_locked(&self, item: QueueItem, seek_ms: u64) -> bool {
         log_i!(
             TAG,
             "start_playback_at: item={:?}, seek_ms={}",
@@ -377,6 +401,14 @@ impl PlaybackEngine {
         }
     }
 
+    pub(crate) fn is_current_session(&self, session: &Arc<TrackSession>) -> bool {
+        self.current_session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, session))
+    }
+
     fn spawn_watcher(
         self: &Self,
         session: Arc<TrackSession>,
@@ -465,7 +497,8 @@ impl PlaybackEngine {
     }
 
     fn advance_at_end(&self, session: &Arc<TrackSession>) {
-        if session.is_cancelled() {
+        let _transition = self.transition.lock().unwrap();
+        if session.is_cancelled() || !self.is_current_session(session) {
             return;
         }
         let mode = self.play_mode();
@@ -475,13 +508,13 @@ impl PlaybackEngine {
         };
         match next {
             Some(item) => {
-                if !self.start_playback(item) {
+                if !self.start_playback_locked(item) {
                     self.queue.lock().unwrap().restore_current_index(previous);
-                    self.stop();
+                    self.stop_locked();
                 }
             }
             None => {
-                self.stop();
+                self.stop_locked();
             }
         }
     }

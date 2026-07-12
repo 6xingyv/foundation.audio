@@ -242,6 +242,17 @@ mod tests {
     }
 
     #[test]
+    fn single_loop_reopens_the_current_item_in_both_directions() {
+        let mut queue = queue(3);
+        queue.set_current_index(1);
+
+        assert_eq!(path(queue.peek_next(PlayMode::SingleLoop).unwrap()), "1");
+        assert_eq!(path(queue.next(PlayMode::SingleLoop).unwrap()), "1");
+        assert_eq!(path(queue.previous(PlayMode::SingleLoop).unwrap()), "1");
+        assert_eq!(queue.current_index(), Some(1));
+    }
+
+    #[test]
     fn shuffle_peek_matches_advance_across_many_cycles() {
         let mut queue = queue(5);
         queue.set_current_index(0);

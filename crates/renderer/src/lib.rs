@@ -234,6 +234,14 @@ impl Renderer {
         self.current_frame
     }
 
+    /// Position of the follow track while a crossfade is active.
+    pub fn crossfade_follow_frame(&self) -> Option<u64> {
+        self.recipe_chain
+            .iter()
+            .find(|recipe| recipe.is_crossfade())
+            .map(|recipe| recipe.follow_frames_consumed())
+    }
+
     pub fn lead_is_empty(&self) -> bool {
         self.lead_consumer
             .as_ref()
@@ -438,5 +446,42 @@ mod tests {
         let mut output = [1.0; 8];
         assert_eq!(recipe.process(&mut output, 0, 2), 8);
         assert_eq!(recipe.follow_frames_consumed(), 4);
+    }
+
+    #[test]
+    fn crossfade_starts_follow_at_the_boundary_inside_a_buffer() {
+        let (mut lead_producer, lead_consumer) = HeapRb::<f32>::new(16).split();
+        lead_producer.push_slice(&[1.0; 8]);
+        let (mut follow_producer, follow_consumer) = HeapRb::<f32>::new(16).split();
+        follow_producer.push_slice(&[1.0; 8]);
+
+        let mut renderer = Renderer::new(2);
+        renderer.begin_track(lead_consumer, 0, None);
+        renderer.begin_crossfade(2, 4, follow_consumer, None);
+        let mut output = [0.0; 8];
+        renderer.process_output(&mut output);
+
+        assert_eq!(renderer.current_frame(), 4);
+        assert_eq!(renderer.crossfade_follow_frame(), Some(2));
+        assert_eq!(follow_producer.occupied_len(), 4);
+        assert_eq!(output[0], 1.0);
+        assert_eq!(output[1], 1.0);
+    }
+
+    #[test]
+    fn finishing_crossfade_promotes_follow_timeline() {
+        let (mut lead_producer, lead_consumer) = HeapRb::<f32>::new(16).split();
+        lead_producer.push_slice(&[1.0; 8]);
+        let (mut follow_producer, follow_consumer) = HeapRb::<f32>::new(16).split();
+        follow_producer.push_slice(&[1.0; 8]);
+
+        let mut renderer = Renderer::new(2);
+        renderer.begin_track(lead_consumer, 0, None);
+        renderer.begin_crossfade(0, 4, follow_consumer, None);
+        renderer.process_output(&mut [0.0; 8]);
+
+        assert_eq!(renderer.finish_crossfade(None), Some(4));
+        assert_eq!(renderer.current_frame(), 4);
+        assert_eq!(renderer.crossfade_follow_frame(), None);
     }
 }

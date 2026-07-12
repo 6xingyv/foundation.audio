@@ -52,6 +52,10 @@ pub(crate) fn trigger_crossfade(
     cross_start_frame: u64,
     xfade_ms: u64,
 ) -> bool {
+    let _transition = engine.transition.lock().unwrap();
+    if session.is_cancelled() || !engine.is_current_session(session) {
+        return false;
+    }
     log_i!(
         TAG,
         "trigger_crossfade: sr={}, xfade_ms={}",
@@ -119,6 +123,10 @@ pub(crate) fn trigger_crossfade(
         .shared_state
         .duration_ms
         .store(meta_b.duration_ms, Ordering::Relaxed);
+    engine
+        .shared_state
+        .current_frame
+        .store(0, Ordering::Relaxed);
 
     *engine.current_session.lock().unwrap() = Some(new_session.clone());
 
@@ -133,23 +141,53 @@ pub(crate) fn trigger_crossfade(
                 old_session.cancel();
                 return;
             }
-            if renderer_c.lock().unwrap().current_frame() >= crossfade_end {
+            let (lead_frame, follow_frame, is_paused) = {
+                let renderer = renderer_c.lock().unwrap();
+                (
+                    renderer.current_frame(),
+                    renderer.crossfade_follow_frame().unwrap_or(0),
+                    renderer.is_paused(),
+                )
+            };
+            engine_handle
+                .shared_state
+                .current_frame
+                .store(follow_frame, Ordering::Relaxed);
+            engine_handle
+                .shared_state
+                .is_paused
+                .store(is_paused as u32, Ordering::Relaxed);
+            if lead_frame >= crossfade_end {
                 break;
             }
             thread::sleep(Duration::from_millis(10));
         }
 
-        let Some(follow_frames) = renderer_c.lock().unwrap().finish_crossfade(replay_gain) else {
-            new_session_c.cancel();
+        let _transition = engine_handle.transition.lock().unwrap();
+        if new_session_c.is_cancelled() || !engine_handle.is_current_session(&new_session_c) {
             old_session.cancel();
             return;
+        }
+        let (follow_frames, is_paused) = {
+            let mut renderer = renderer_c.lock().unwrap();
+            let is_paused = renderer.is_paused();
+            let Some(follow_frames) = renderer.finish_crossfade(replay_gain) else {
+                new_session_c.cancel();
+                old_session.cancel();
+                return;
+            };
+            (follow_frames, is_paused)
         };
         old_session.cancel();
         engine_handle
             .shared_state
             .current_frame
             .store(follow_frames, Ordering::Relaxed);
-        *engine_handle.state.write().unwrap() = PlayerState::Playing;
+        *engine_handle.state.write().unwrap() = if is_paused {
+            PlayerState::Paused
+        } else {
+            PlayerState::Playing
+        };
 
         engine_handle.spawn_watcher(new_session_c.clone(), renderer_c, sample_rate, channels);
     });
