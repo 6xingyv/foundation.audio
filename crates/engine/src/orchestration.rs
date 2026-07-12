@@ -2,7 +2,7 @@
 //! `lib.rs` to keep the public engine surface readable.
 
 use crate::{PlaybackEngine, TAG, open_source_for_item};
-use renderer::{CrossfadeRecipe, Renderer, ReplayGainRecipe};
+use renderer::Renderer;
 use ringbuf::HeapRb;
 use ringbuf::traits::Split;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -101,16 +101,10 @@ pub(crate) fn trigger_crossfade(
     } else {
         None
     };
-    {
-        let mut r = renderer.lock().unwrap();
-        r.recipe_chain
-            .push(Box::new(CrossfadeRecipe::with_follow_gain(
-                cross_start_frame,
-                cross_frames,
-                cons_b,
-                replay_gain,
-            )));
-    }
+    renderer
+        .lock()
+        .unwrap()
+        .begin_crossfade(cross_start_frame, cross_frames, cons_b, replay_gain);
 
     // Advance queue index NOW (not after xfade completes) so UI and the
     // engine's notion of "current track" stay consistent with the audio.
@@ -139,33 +133,17 @@ pub(crate) fn trigger_crossfade(
                 old_session.cancel();
                 return;
             }
-            if renderer_c.lock().unwrap().current_frame >= crossfade_end {
+            if renderer_c.lock().unwrap().current_frame() >= crossfade_end {
                 break;
             }
             thread::sleep(Duration::from_millis(10));
         }
 
-        let mut next_consumer = None;
-        let mut follow_frames = 0;
-        {
-            let mut rnd = renderer_c.lock().unwrap();
-            for recipe in &mut rnd.recipe_chain {
-                if recipe.is_crossfade() {
-                    follow_frames = recipe.follow_frames_consumed();
-                    if let Some(cons) = recipe.take_follow_consumer() {
-                        next_consumer = Some(cons);
-                    }
-                }
-            }
-            if let Some(cons) = next_consumer {
-                rnd.recipe_chain.clear();
-                if let Some(gain) = replay_gain {
-                    rnd.recipe_chain.push(Box::new(ReplayGainRecipe::new(gain)));
-                }
-                rnd.lead_consumer = Some(cons);
-                rnd.current_frame = follow_frames;
-            }
-        }
+        let Some(follow_frames) = renderer_c.lock().unwrap().finish_crossfade(replay_gain) else {
+            new_session_c.cancel();
+            old_session.cancel();
+            return;
+        };
         old_session.cancel();
         engine_handle
             .shared_state

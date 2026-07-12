@@ -6,9 +6,9 @@
 //! or ffmpeg.
 
 use queue::Queue;
-use renderer::{AudioOutput, Renderer, ReplayGainRecipe};
+use renderer::{AudioOutput, Renderer};
 use ringbuf::HeapRb;
-use ringbuf::traits::{Observer, Split};
+use ringbuf::traits::Split;
 use source::AudioSource;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -198,8 +198,9 @@ impl PlaybackEngine {
             return;
         }
         if let Some(out) = self.output.lock().unwrap().as_ref() {
-            if let Ok(mut r) = out.renderer.lock() {
-                r.is_paused = true;
+            let renderer = out.renderer();
+            if let Ok(mut renderer) = renderer.lock() {
+                renderer.set_paused(true);
             }
         }
         *self.state.write().unwrap() = PlayerState::Paused;
@@ -211,8 +212,9 @@ impl PlaybackEngine {
             return;
         }
         if let Some(out) = self.output.lock().unwrap().as_ref() {
-            if let Ok(mut r) = out.renderer.lock() {
-                r.is_paused = false;
+            let renderer = out.renderer();
+            if let Ok(mut renderer) = renderer.lock() {
+                renderer.set_paused(false);
             }
         }
         *self.state.write().unwrap() = PlayerState::Playing;
@@ -222,11 +224,9 @@ impl PlaybackEngine {
     pub fn stop(&self) {
         self.cancel_current_session();
         if let Some(out) = self.output.lock().unwrap().as_ref() {
-            if let Ok(mut r) = out.renderer.lock() {
-                r.is_paused = true;
-                r.lead_consumer = None;
-                r.recipe_chain.clear();
-                r.current_frame = 0;
+            let renderer = out.renderer();
+            if let Ok(mut renderer) = renderer.lock() {
+                renderer.stop();
             }
         }
         *self.state.write().unwrap() = PlayerState::Stopped;
@@ -314,8 +314,8 @@ impl PlaybackEngine {
             }
         }
         let out = out_guard.as_mut().unwrap();
-        let sample_rate = out.sample_rate;
-        let channels = out.channels;
+        let sample_rate = out.sample_rate();
+        let channels = out.channels();
         metadata.sample_rate = sample_rate;
         metadata.channels = channels;
 
@@ -335,18 +335,17 @@ impl PlaybackEngine {
         // output path is ready. Failed switches therefore leave playback intact.
         self.cancel_current_session();
 
-        {
-            let mut r = out.renderer.lock().unwrap();
-            r.lead_consumer = Some(cons);
-            r.recipe_chain.clear();
-            if self.settings.read().unwrap().replay_gain_enabled {
-                if let Some(gain) = metadata.replay_gain_db {
-                    r.recipe_chain.push(Box::new(ReplayGainRecipe::new(gain)));
-                }
-            }
-            r.is_paused = false;
-            r.current_frame = (seek_ms * sample_rate as u64) / 1000;
-        }
+        let replay_gain = if self.settings.read().unwrap().replay_gain_enabled {
+            metadata.replay_gain_db
+        } else {
+            None
+        };
+        let renderer = out.renderer();
+        renderer.lock().unwrap().begin_track(
+            cons,
+            (seek_ms * sample_rate as u64) / 1000,
+            replay_gain,
+        );
 
         let cancel_dec = session.cancel_handle();
         let decode_session = session.clone();
@@ -371,7 +370,6 @@ impl PlaybackEngine {
 
         *self.current_session.lock().unwrap() = Some(session.clone());
 
-        let renderer = out.renderer.clone();
         drop(out_guard);
 
         self.spawn_watcher(session, renderer, sample_rate, channels);
@@ -404,14 +402,7 @@ impl PlaybackEngine {
 
                 let (current_f, is_paused, lead_is_empty) = {
                     let r = renderer.lock().unwrap();
-                    (
-                        r.current_frame,
-                        r.is_paused,
-                        r.lead_consumer
-                            .as_ref()
-                            .map(|consumer| consumer.is_empty())
-                            .unwrap_or(true),
-                    )
+                    (r.current_frame(), r.is_paused(), r.lead_is_empty())
                 };
 
                 engine

@@ -1,10 +1,10 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
 use ringbuf::HeapCons;
-use ringbuf::traits::Consumer;
+use ringbuf::traits::{Consumer, Observer};
 use std::sync::{Arc, Mutex};
 
-pub trait AudioRecipe: Send {
+trait AudioRecipe: Send {
     /// Processes a hardware buffer and returns how many samples the recipe
     /// supplied independently of the lead track.
     fn process(&mut self, buffer: &mut [f32], current_frame: u64, channels: u16) -> usize;
@@ -19,12 +19,12 @@ pub trait AudioRecipe: Send {
     }
 }
 
-pub struct ReplayGainRecipe {
-    pub scale: f32,
+struct ReplayGainRecipe {
+    scale: f32,
 }
 
 impl ReplayGainRecipe {
-    pub fn new(gain_db: f32) -> Self {
+    fn new(gain_db: f32) -> Self {
         let gain_db = if gain_db.is_finite() {
             gain_db.clamp(-60.0, 24.0)
         } else {
@@ -45,21 +45,22 @@ impl AudioRecipe for ReplayGainRecipe {
     }
 }
 
-pub struct CrossfadeRecipe {
-    pub start_frame: u64,
-    pub duration_frames: u64,
-    pub follow_consumer: Option<HeapCons<f32>>,
-    pub scratch_buffer: Vec<f32>,
+struct CrossfadeRecipe {
+    start_frame: u64,
+    duration_frames: u64,
+    follow_consumer: Option<HeapCons<f32>>,
+    scratch_buffer: Vec<f32>,
     follow_scale: f32,
     follow_frames_consumed: u64,
 }
 
 impl CrossfadeRecipe {
-    pub fn new(start_frame: u64, duration_frames: u64, follow_consumer: HeapCons<f32>) -> Self {
+    #[cfg(test)]
+    fn new(start_frame: u64, duration_frames: u64, follow_consumer: HeapCons<f32>) -> Self {
         Self::with_follow_gain(start_frame, duration_frames, follow_consumer, None)
     }
 
-    pub fn with_follow_gain(
+    fn with_follow_gain(
         start_frame: u64,
         duration_frames: u64,
         follow_consumer: HeapCons<f32>,
@@ -145,11 +146,11 @@ impl AudioRecipe for CrossfadeRecipe {
 }
 
 pub struct Renderer {
-    pub lead_consumer: Option<HeapCons<f32>>,
-    pub recipe_chain: Vec<Box<dyn AudioRecipe>>,
-    pub current_frame: u64,
-    pub channels: u16,
-    pub is_paused: bool,
+    lead_consumer: Option<HeapCons<f32>>,
+    recipe_chain: Vec<Box<dyn AudioRecipe>>,
+    current_frame: u64,
+    channels: u16,
+    is_paused: bool,
 }
 
 impl Renderer {
@@ -161,6 +162,83 @@ impl Renderer {
             channels: channels.max(1),
             is_paused: false,
         }
+    }
+
+    pub fn begin_track(
+        &mut self,
+        consumer: HeapCons<f32>,
+        start_frame: u64,
+        replay_gain_db: Option<f32>,
+    ) {
+        self.lead_consumer = Some(consumer);
+        self.recipe_chain.clear();
+        if let Some(gain) = replay_gain_db {
+            self.recipe_chain
+                .push(Box::new(ReplayGainRecipe::new(gain)));
+        }
+        self.current_frame = start_frame;
+        self.is_paused = false;
+    }
+
+    pub fn begin_crossfade(
+        &mut self,
+        start_frame: u64,
+        duration_frames: u64,
+        follow_consumer: HeapCons<f32>,
+        follow_gain_db: Option<f32>,
+    ) {
+        self.recipe_chain.retain(|recipe| !recipe.is_crossfade());
+        self.recipe_chain
+            .push(Box::new(CrossfadeRecipe::with_follow_gain(
+                start_frame,
+                duration_frames,
+                follow_consumer,
+                follow_gain_db,
+            )));
+    }
+
+    pub fn finish_crossfade(&mut self, replay_gain_db: Option<f32>) -> Option<u64> {
+        let recipe = self
+            .recipe_chain
+            .iter_mut()
+            .find(|recipe| recipe.is_crossfade())?;
+        let follow_frames = recipe.follow_frames_consumed();
+        let consumer = recipe.take_follow_consumer()?;
+
+        self.recipe_chain.clear();
+        if let Some(gain) = replay_gain_db {
+            self.recipe_chain
+                .push(Box::new(ReplayGainRecipe::new(gain)));
+        }
+        self.lead_consumer = Some(consumer);
+        self.current_frame = follow_frames;
+        Some(follow_frames)
+    }
+
+    pub fn stop(&mut self) {
+        self.is_paused = true;
+        self.lead_consumer = None;
+        self.recipe_chain.clear();
+        self.current_frame = 0;
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        self.is_paused = paused;
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.is_paused
+    }
+
+    pub fn current_frame(&self) -> u64 {
+        self.current_frame
+    }
+
+    pub fn lead_is_empty(&self) -> bool {
+        self.lead_consumer
+            .as_ref()
+            .map(|consumer| consumer.is_empty())
+            .unwrap_or(true)
     }
 
     pub fn process_output(&mut self, output_buffer: &mut [f32]) {
@@ -189,13 +267,25 @@ impl Renderer {
 }
 
 pub struct AudioOutput {
-    pub renderer: Arc<Mutex<Renderer>>,
-    pub sample_rate: u32,
-    pub channels: u16,
+    renderer: Arc<Mutex<Renderer>>,
+    sample_rate: u32,
+    channels: u16,
     _stream: Stream,
 }
 
 impl AudioOutput {
+    pub fn renderer(&self) -> Arc<Mutex<Renderer>> {
+        self.renderer.clone()
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    pub fn channels(&self) -> u16 {
+        self.channels
+    }
+
     pub fn new(preferred_sample_rate: Option<u32>) -> Result<Self, anyhow::Error> {
         let host = cpal::default_host();
         let device = host
