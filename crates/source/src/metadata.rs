@@ -115,9 +115,20 @@ pub fn probe_from_input(format_ctx: &Input) -> Result<TrackMetadata, ffmpeg_next
 }
 
 pub fn probe_path<P: AsRef<Path>>(path: P) -> Result<TrackMetadata, ffmpeg_next::Error> {
-    ffmpeg_next::init()?;
-    let format_ctx = ffmpeg_next::format::input(&path)?;
-    probe_from_input(&format_ctx)
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+
+        let file = std::fs::File::open(path).map_err(|_| ffmpeg_next::Error::InvalidData)?;
+        return probe_fd(file.as_raw_fd());
+    }
+
+    #[cfg(not(unix))]
+    {
+        ffmpeg_next::init()?;
+        let format_ctx = ffmpeg_next::format::input(&path)?;
+        probe_from_input(&format_ctx)
+    }
 }
 
 pub fn probe_fd(fd: i32) -> Result<TrackMetadata, ffmpeg_next::Error> {

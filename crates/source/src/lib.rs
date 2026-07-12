@@ -35,21 +35,36 @@ unsafe impl Send for AudioSource {}
 
 impl AudioSource {
     pub fn open_path<P: AsRef<Path>>(path: P) -> Result<(Self, TrackMetadata), ffmpeg_next::Error> {
-        ffmpeg_next::init()?;
-        let format_ctx = ffmpeg_next::format::input(&path)?;
-        let (decoder_ctx, metadata) = build_decoder_and_meta(&format_ctx)?;
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
 
-        Ok((
-            Self {
-                format_ctx: Some(format_ctx),
-                decoder_ctx,
-                resampler: None,
-                target_sample_rate: metadata.sample_rate,
-                target_channels: metadata.channels,
-                _fd_handle: None,
-            },
-            metadata,
-        ))
+            // Minimal Android FFmpeg builds often omit the `file` protocol.
+            // Open the filesystem path with the OS and feed its descriptor to
+            // our custom AVIOContext instead, which also gives path and
+            // content-URI playback identical seek/replay semantics.
+            let file = std::fs::File::open(path).map_err(|_| ffmpeg_next::Error::InvalidData)?;
+            return Self::open_fd(file.as_raw_fd());
+        }
+
+        #[cfg(not(unix))]
+        {
+            ffmpeg_next::init()?;
+            let format_ctx = ffmpeg_next::format::input(&path)?;
+            let (decoder_ctx, metadata) = build_decoder_and_meta(&format_ctx)?;
+
+            Ok((
+                Self {
+                    format_ctx: Some(format_ctx),
+                    decoder_ctx,
+                    resampler: None,
+                    target_sample_rate: metadata.sample_rate,
+                    target_channels: metadata.channels,
+                    _fd_handle: None,
+                },
+                metadata,
+            ))
+        }
     }
 
     pub fn open_fd(fd: i32) -> Result<(Self, TrackMetadata), ffmpeg_next::Error> {
