@@ -99,7 +99,7 @@ impl AudioRecipe for CrossfadeRecipe {
 
         self.follow_frames_consumed += (follow_read / channels) as u64;
 
-        for i in 0..len {
+        for (i, sample) in buffer.iter_mut().enumerate() {
             let frame_idx = current_frame + (i / channels) as u64;
 
             let fade_factor = if frame_idx < self.start_frame {
@@ -114,14 +114,14 @@ impl AudioRecipe for CrossfadeRecipe {
             let follow_gain = fade_factor.sqrt();
 
             // Apply gains. If follow_read < i, follow_buffer[i] is 0.0 (from fill)
-            let lead_part = buffer[i] * lead_gain;
+            let lead_part = *sample * lead_gain;
             let follow_part = if i >= start_sample && i < start_sample + follow_read {
                 self.scratch_buffer[i] * self.follow_scale * follow_gain
             } else {
                 0.0
             };
 
-            buffer[i] = lead_part + follow_part;
+            *sample = lead_part + follow_part;
         }
 
         if follow_read == 0 {
