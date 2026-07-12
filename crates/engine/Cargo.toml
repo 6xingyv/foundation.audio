@@ -9,7 +9,6 @@ crate-type = ["rlib"]
 
 [dependencies]
 anyhow = "1.0.102"
-libc = "0.2"
 ringbuf = "0.4.8"
 ffmpeg-next = "8.1.0"
 types = { path = "../types" }

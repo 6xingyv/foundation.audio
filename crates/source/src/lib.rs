@@ -6,19 +6,19 @@
 use ffmpeg_next::decoder::Audio;
 use ffmpeg_next::format::context::Input;
 use ffmpeg_next::software::resampling::Context as ResamplerContext;
+use ringbuf::HeapProd;
+use ringbuf::traits::Producer;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use types::TrackMetadata;
 use util::fd_io::FdFormatHandle;
 use util::{log_d, log_e, log_i, log_w};
-use ringbuf::traits::Producer;
-use ringbuf::HeapProd;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 
 const TAG: &str = "mf-source";
 
 mod metadata;
-pub use metadata::{probe_from_input, probe_path, probe_fd};
+pub use metadata::{probe_fd, probe_from_input, probe_path};
 
 pub struct AudioSource {
     format_ctx: Option<Input>,
@@ -29,12 +29,12 @@ pub struct AudioSource {
     fd_handle: Option<FdFormatHandle>,
 }
 
+// SAFETY: all FFmpeg contexts are exclusively owned by AudioSource and are
+// moved to one decoder thread; they are never accessed concurrently.
 unsafe impl Send for AudioSource {}
 
 impl AudioSource {
-    pub fn open_path<P: AsRef<Path>>(
-        path: P,
-    ) -> Result<(Self, TrackMetadata), ffmpeg_next::Error> {
+    pub fn open_path<P: AsRef<Path>>(path: P) -> Result<(Self, TrackMetadata), ffmpeg_next::Error> {
         ffmpeg_next::init()?;
         let format_ctx = ffmpeg_next::format::input(&path)?;
         let (decoder_ctx, metadata) = build_decoder_and_meta(&format_ctx)?;
@@ -54,7 +54,7 @@ impl AudioSource {
 
     pub fn open_fd(fd: i32) -> Result<(Self, TrackMetadata), ffmpeg_next::Error> {
         let mut handle = FdFormatHandle::open(fd)?;
-        let format_ctx = handle.take_input().unwrap();
+        let format_ctx = handle.take_input()?;
         let (decoder_ctx, metadata) = build_decoder_and_meta(&format_ctx)?;
 
         Ok((
@@ -104,8 +104,12 @@ impl AudioSource {
         producer: &mut HeapProd<f32>,
         cancel: Arc<AtomicBool>,
     ) -> Result<(), ffmpeg_next::Error> {
-        log_i!(TAG, "decode_and_push start: target_sr={}, target_ch={}",
-            self.target_sample_rate, self.target_channels);
+        log_i!(
+            TAG,
+            "decode_and_push start: target_sr={}, target_ch={}",
+            self.target_sample_rate,
+            self.target_channels
+        );
 
         let format_ctx = self.format_ctx.as_mut().unwrap();
         let stream_index = format_ctx
@@ -117,8 +121,12 @@ impl AudioSource {
         let mut packets = format_ctx.packets();
 
         while let Some((stream, packet)) = packets.next() {
-            if cancel.load(Ordering::Relaxed) { break; }
-            if stream.index() != stream_index { continue; }
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            if stream.index() != stream_index {
+                continue;
+            }
 
             if self.decoder_ctx.send_packet(&packet).is_err() {
                 continue;
@@ -126,7 +134,9 @@ impl AudioSource {
 
             let mut decoded = ffmpeg_next::frame::Audio::empty();
             while self.decoder_ctx.receive_frame(&mut decoded).is_ok() {
-                if cancel.load(Ordering::Relaxed) { return Ok(()); }
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
                 push_frame(
                     &mut self.resampler,
                     self.target_sample_rate,
@@ -138,13 +148,17 @@ impl AudioSource {
             }
         }
 
-        if cancel.load(Ordering::Relaxed) { return Ok(()); }
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
 
         log_i!(TAG, "decode_and_push: flushing EOF frames");
         let _ = self.decoder_ctx.send_eof();
         let mut decoded = ffmpeg_next::frame::Audio::empty();
         while self.decoder_ctx.receive_frame(&mut decoded).is_ok() {
-            if cancel.load(Ordering::Relaxed) { return Ok(()); }
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(());
+            }
             push_frame(
                 &mut self.resampler,
                 self.target_sample_rate,
@@ -185,11 +199,17 @@ fn push_frame(
     if resampler_slot.is_none() {
         let mut layout = decoded.channel_layout();
         let channels = decoded.channels() as i32;
-        let rate = if decoded.rate() > 0 { decoded.rate() } else { target_sr };
+        let rate = if decoded.rate() > 0 {
+            decoded.rate()
+        } else {
+            target_sr
+        };
         if layout.is_empty() {
-            layout = ffmpeg_next::channel_layout::ChannelLayout::default(
-                if channels > 0 { channels } else { 2 },
-            );
+            layout = ffmpeg_next::channel_layout::ChannelLayout::default(if channels > 0 {
+                channels
+            } else {
+                2
+            });
         }
         let target_layout = ffmpeg_next::channel_layout::ChannelLayout::default(target_ch as i32);
         match ResamplerContext::get(
@@ -208,7 +228,9 @@ fn push_frame(
         }
     }
 
-    let Some(resampler) = resampler_slot.as_mut() else { return Ok(()); };
+    let Some(resampler) = resampler_slot.as_mut() else {
+        return Ok(());
+    };
 
     let mut resampled = ffmpeg_next::frame::Audio::empty();
     if resampler.run(decoded, &mut resampled).is_err() {
@@ -219,15 +241,24 @@ fn push_frame(
     let nb_samples = resampled.samples();
     let channels = resampled.channels();
     let total = nb_samples * channels as usize;
-    if total == 0 { return Ok(()); }
+    if total == 0 {
+        return Ok(());
+    }
 
-    let data = unsafe {
-        std::slice::from_raw_parts((*resampled.as_ptr()).data[0] as *const f32, total)
-    };
+    if !resampled.is_packed() || resampled.planes() == 0 {
+        return Err(ffmpeg_next::Error::InvalidData);
+    }
+    let samples = bytemuck::try_cast_slice::<u8, f32>(resampled.data(0))
+        .map_err(|_| ffmpeg_next::Error::InvalidData)?;
+    let data = samples
+        .get(..total)
+        .ok_or(ffmpeg_next::Error::InvalidData)?;
 
     let mut remaining = data;
     while !remaining.is_empty() {
-        if cancel.load(Ordering::Relaxed) { return Ok(()); }
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let pushed = producer.push_slice(remaining);
         remaining = &remaining[pushed..];
         if !remaining.is_empty() {

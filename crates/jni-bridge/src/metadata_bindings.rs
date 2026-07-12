@@ -1,8 +1,8 @@
 //! getMetadata / getPlaybackStatus / extractMetadataFd JNI bindings.
 
+use jni::JNIEnv;
 use jni::objects::{JClass, JObject};
 use jni::sys::{jbyteArray, jint, jobject};
-use jni::JNIEnv;
 use util::fd_io::FdFormatHandle;
 
 use crate::engine;
@@ -19,11 +19,21 @@ pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_getMetad
     let class = "com/mocharealm/foundation/audio/TrackMetadata";
     let sig = "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;IIIJ)V";
 
-    let title = env.new_string(m.title.as_deref().unwrap_or("")).unwrap_or_default();
-    let artist = env.new_string(m.artist.as_deref().unwrap_or("")).unwrap_or_default();
-    let album = env.new_string(m.album.as_deref().unwrap_or("")).unwrap_or_default();
-    let genre = env.new_string(m.genre.as_deref().unwrap_or("")).unwrap_or_default();
-    let lyrics = env.new_string(m.lyrics.as_deref().unwrap_or("")).unwrap_or_default();
+    let title = env
+        .new_string(m.title.as_deref().unwrap_or(""))
+        .unwrap_or_default();
+    let artist = env
+        .new_string(m.artist.as_deref().unwrap_or(""))
+        .unwrap_or_default();
+    let album = env
+        .new_string(m.album.as_deref().unwrap_or(""))
+        .unwrap_or_default();
+    let genre = env
+        .new_string(m.genre.as_deref().unwrap_or(""))
+        .unwrap_or_default();
+    let lyrics = env
+        .new_string(m.lyrics.as_deref().unwrap_or(""))
+        .unwrap_or_default();
 
     match env.new_object(
         class,
@@ -46,13 +56,17 @@ pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_getMetad
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_getPlaybackStatus<'local>(
+pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_getPlaybackStatus<
+    'local,
+>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jobject {
     let state = engine().shared_state();
     let sr = state.sample_rate.load(std::sync::atomic::Ordering::Relaxed);
-    let frame = state.current_frame.load(std::sync::atomic::Ordering::Relaxed);
+    let frame = state
+        .current_frame
+        .load(std::sync::atomic::Ordering::Relaxed);
     let is_paused = state.is_paused.load(std::sync::atomic::Ordering::Relaxed) != 0;
     let duration_ms = state.duration_ms.load(std::sync::atomic::Ordering::Relaxed);
     let pos_ms = if sr > 0 { frame * 1000 / sr as u64 } else { 0 };
@@ -75,7 +89,9 @@ pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_getPlayb
 /// Extracts all tags + cover art from an fd without starting playback.
 /// Fills `tags_map` (a Java HashMap<String,String>) and returns cover bytes.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_extractMetadataFd<'local>(
+pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_extractMetadataFd<
+    'local,
+>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     fd: jint,
@@ -86,26 +102,39 @@ pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_extractM
         Ok(h) => h,
         Err(_) => return std::ptr::null_mut(),
     };
-    let format_ctx = handle.input();
+    let Some(format_ctx) = handle.input() else {
+        return std::ptr::null_mut();
+    };
 
     let duration_sec = format_ctx.duration() as f64 / ffmpeg_next::ffi::AV_TIME_BASE as f64;
     if duration_sec > 0.0 {
-        put_tag(&mut env, &tags_map, "duration", &format!("{:.3}", duration_sec));
+        put_tag(
+            &mut env,
+            &tags_map,
+            "duration",
+            &format!("{:.3}", duration_sec),
+        );
     }
 
     for (k, v) in format_ctx.metadata().iter() {
-        if k.eq_ignore_ascii_case("duration") { continue; }
+        if k.eq_ignore_ascii_case("duration") {
+            continue;
+        }
         put_tag(&mut env, &tags_map, k, v);
     }
 
     for stream in format_ctx.streams() {
         for (k, v) in stream.metadata().iter() {
-            if k.eq_ignore_ascii_case("duration") { continue; }
+            if k.eq_ignore_ascii_case("duration") {
+                continue;
+            }
             put_tag(&mut env, &tags_map, k, v);
         }
     }
 
-    let cover = extract_cover(format_ctx);
+    let cover = source::probe_from_input(format_ctx)
+        .ok()
+        .and_then(|metadata| metadata.cover_art);
     drop(handle);
 
     match cover {
@@ -118,8 +147,12 @@ pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_extractM
 }
 
 fn put_tag(env: &mut JNIEnv, map: &JObject, k: &str, v: &str) {
-    let Ok(jk) = env.new_string(k) else { return; };
-    let Ok(jv) = env.new_string(v) else { return; };
+    let Ok(jk) = env.new_string(k) else {
+        return;
+    };
+    let Ok(jv) = env.new_string(v) else {
+        return;
+    };
     if let Ok(ret) = env.call_method(
         map,
         "put",
@@ -127,26 +160,11 @@ fn put_tag(env: &mut JNIEnv, map: &JObject, k: &str, v: &str) {
         &[(&jk).into(), (&jv).into()],
     ) {
         if let Ok(obj) = ret.l() {
-            if !obj.is_null() { let _ = env.delete_local_ref(obj); }
+            if !obj.is_null() {
+                let _ = env.delete_local_ref(obj);
+            }
         }
     }
     let _ = env.delete_local_ref(jk);
     let _ = env.delete_local_ref(jv);
-}
-
-fn extract_cover(format_ctx: &ffmpeg_next::format::context::Input) -> Option<Vec<u8>> {
-    for stream in format_ctx.streams() {
-        unsafe {
-            let av_stream = stream.as_ptr();
-            let disposition = (*av_stream).disposition;
-            if (disposition & ffmpeg_next::ffi::AV_DISPOSITION_ATTACHED_PIC) != 0 {
-                let packet = &(*av_stream).attached_pic;
-                if !packet.data.is_null() && packet.size > 0 {
-                    let slice = std::slice::from_raw_parts(packet.data, packet.size as usize);
-                    return Some(slice.to_vec());
-                }
-            }
-        }
-    }
-    None
 }

@@ -4,11 +4,7 @@
 #[macro_export]
 macro_rules! log_d {
     ($tag:expr, $($arg:tt)*) => {{
-        let msg = std::ffi::CString::new(format!($($arg)*)).unwrap_or_default();
-        let tag = std::ffi::CString::new($tag).unwrap_or_default();
-        unsafe {
-            $crate::__android::__android_log_print(3, tag.as_ptr(), msg.as_ptr());
-        }
+        $crate::__android::write(3, $tag, &format!($($arg)*));
     }};
 }
 
@@ -16,11 +12,7 @@ macro_rules! log_d {
 #[macro_export]
 macro_rules! log_i {
     ($tag:expr, $($arg:tt)*) => {{
-        let msg = std::ffi::CString::new(format!($($arg)*)).unwrap_or_default();
-        let tag = std::ffi::CString::new($tag).unwrap_or_default();
-        unsafe {
-            $crate::__android::__android_log_print(4, tag.as_ptr(), msg.as_ptr());
-        }
+        $crate::__android::write(4, $tag, &format!($($arg)*));
     }};
 }
 
@@ -28,11 +20,7 @@ macro_rules! log_i {
 #[macro_export]
 macro_rules! log_w {
     ($tag:expr, $($arg:tt)*) => {{
-        let msg = std::ffi::CString::new(format!($($arg)*)).unwrap_or_default();
-        let tag = std::ffi::CString::new($tag).unwrap_or_default();
-        unsafe {
-            $crate::__android::__android_log_print(5, tag.as_ptr(), msg.as_ptr());
-        }
+        $crate::__android::write(5, $tag, &format!($($arg)*));
     }};
 }
 
@@ -40,11 +28,7 @@ macro_rules! log_w {
 #[macro_export]
 macro_rules! log_e {
     ($tag:expr, $($arg:tt)*) => {{
-        let msg = std::ffi::CString::new(format!($($arg)*)).unwrap_or_default();
-        let tag = std::ffi::CString::new($tag).unwrap_or_default();
-        unsafe {
-            $crate::__android::__android_log_print(6, tag.as_ptr(), msg.as_ptr());
-        }
+        $crate::__android::write(6, $tag, &format!($($arg)*));
     }};
 }
 
@@ -65,7 +49,17 @@ macro_rules! log_e { ($tag:expr, $($arg:tt)*) => { eprintln!("[{}][E] {}", $tag,
 pub mod __android {
     use std::os::raw::{c_char, c_int};
     unsafe extern "C" {
-        pub fn __android_log_print(prio: c_int, tag: *const c_char, fmt: *const c_char, ...) -> c_int;
+        fn __android_log_print(prio: c_int, tag: *const c_char, fmt: *const c_char, ...) -> c_int;
+    }
+
+    pub fn write(priority: c_int, tag: &str, message: &str) {
+        let message = std::ffi::CString::new(message).unwrap_or_default();
+        let tag = std::ffi::CString::new(tag).unwrap_or_default();
+        // SAFETY: both pointers are valid NUL-terminated strings for the
+        // duration of the call. The message is passed as data, not a format.
+        unsafe {
+            __android_log_print(priority, tag.as_ptr(), c"%s".as_ptr(), message.as_ptr());
+        }
     }
 }
 

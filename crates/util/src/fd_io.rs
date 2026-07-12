@@ -1,26 +1,44 @@
 //! fd-based AVIOContext adapter shared by decoder probing + streaming.
 //!
 //! Creates an FFmpeg AVIOContext that reads/seeks an already-open file
-//! descriptor (Android ParcelFileDescriptor's detached fd). The caller
-//! retains ownership of the fd — this module will NOT close it; use
-//! `FdFormatHandle::drop` to release only the ffmpeg side.
+//! descriptor (Android ParcelFileDescriptor's detached fd). The handle
+//! duplicates the caller's fd and owns that duplicate for its full lifetime.
 
 use ffmpeg_next::ffi::{
-    avformat_alloc_context, avformat_close_input, avformat_find_stream_info,
-    avformat_open_input, avio_alloc_context, avio_context_free, av_free, av_freep, av_malloc,
-    AVFormatContext, AVIOContext, AVSEEK_FORCE, AVSEEK_SIZE,
+    AVFormatContext, AVIOContext, AVSEEK_FORCE, AVSEEK_SIZE, av_free, av_freep, av_malloc,
+    avformat_alloc_context, avformat_close_input, avformat_find_stream_info, avformat_open_input,
+    avio_alloc_context, avio_context_free,
 };
 use ffmpeg_next::format::context::Input;
 
 #[repr(C)]
-pub struct FdIOContext {
-    pub fd: i32,
-    pub file_size: i64,
-    pub start_pos: i64,
+struct FdIOContext {
+    fd: i32,
+    file_size: i64,
+    start_pos: i64,
 }
 
 fn errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+/// Duplicates a borrowed POSIX file descriptor.
+pub fn duplicate_fd(fd: i32) -> Result<i32, std::io::Error> {
+    let duplicate = unsafe { libc::dup(fd) };
+    if duplicate < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(duplicate)
+    }
+}
+
+/// Closes an owned POSIX file descriptor.
+pub fn close_fd(fd: i32) {
+    if fd >= 0 {
+        unsafe {
+            libc::close(fd);
+        }
+    }
 }
 
 unsafe extern "C" fn fd_read_packet(
@@ -33,7 +51,9 @@ unsafe extern "C" fn fd_read_packet(
         let n = unsafe { libc::read(ctx.fd, buf as *mut libc::c_void, buf_size as usize) };
         if n < 0 {
             let err = errno();
-            if err == libc::EINTR { continue; }
+            if err == libc::EINTR {
+                continue;
+            }
             return -err;
         }
         if n == 0 {
@@ -47,16 +67,24 @@ unsafe extern "C" fn fd_seek(opaque: *mut std::ffi::c_void, offset: i64, whence:
     let ctx = unsafe { &*(opaque as *const FdIOContext) };
 
     if whence == AVSEEK_SIZE {
-        return if ctx.file_size >= 0 { ctx.file_size - ctx.start_pos } else { -1 };
+        return if ctx.file_size >= 0 {
+            ctx.file_size - ctx.start_pos
+        } else {
+            -1
+        };
     }
-    if ctx.file_size < 0 { return -1; }
+    if ctx.file_size < 0 {
+        return -1;
+    }
 
     let safe_whence = whence & !AVSEEK_FORCE;
     let target = match safe_whence {
         libc::SEEK_SET => offset,
         libc::SEEK_CUR => {
             let cur = unsafe { libc::lseek64(ctx.fd, 0, libc::SEEK_CUR) };
-            if cur < 0 { return -1; }
+            if cur < 0 {
+                return -1;
+            }
             cur + offset
         }
         libc::SEEK_END => ctx.file_size + offset,
@@ -74,19 +102,17 @@ unsafe extern "C" fn fd_seek(opaque: *mut std::ffi::c_void, offset: i64, whence:
 /// Owns the ffmpeg-side allocations for a fd-backed Input.
 /// Drop order matters: close Input first, then free avio_ctx, then free io_ctx.
 pub struct FdFormatHandle {
-    pub input: Option<Input>,
+    input: Option<Input>,
     avio_ctx: *mut AVIOContext,
     io_ctx: *mut FdIOContext,
 }
 
-unsafe impl Send for FdFormatHandle {}
-
 impl FdFormatHandle {
-    /// Open an FFmpeg Input on `fd`. The fd is not owned/closed here.
+    /// Open an FFmpeg Input on a borrowed `fd`.
     pub fn open(fd: i32) -> Result<Self, ffmpeg_next::Error> {
+        ffmpeg_next::init()?;
+        let fd = duplicate_fd(fd).map_err(|_| ffmpeg_next::Error::Bug)?;
         unsafe {
-            ffmpeg_next::init()?;
-
             let cur = libc::lseek64(fd, 0, libc::SEEK_CUR).max(0);
             let size = libc::lseek64(fd, 0, libc::SEEK_END);
             if size >= 0 {
@@ -95,6 +121,7 @@ impl FdFormatHandle {
 
             let io_ctx = libc::malloc(std::mem::size_of::<FdIOContext>()) as *mut FdIOContext;
             if io_ctx.is_null() {
+                close_fd(fd);
                 return Err(ffmpeg_next::Error::Bug);
             }
             (*io_ctx).fd = fd;
@@ -105,6 +132,7 @@ impl FdFormatHandle {
             let avio_buffer = av_malloc(avio_buffer_size as usize) as *mut u8;
             if avio_buffer.is_null() {
                 libc::free(io_ctx as *mut libc::c_void);
+                close_fd(fd);
                 return Err(ffmpeg_next::Error::Bug);
             }
 
@@ -120,10 +148,17 @@ impl FdFormatHandle {
             if avio_ctx.is_null() {
                 av_free(avio_buffer as *mut std::ffi::c_void);
                 libc::free(io_ctx as *mut libc::c_void);
+                close_fd(fd);
                 return Err(ffmpeg_next::Error::Bug);
             }
 
             let mut fmt: *mut AVFormatContext = avformat_alloc_context();
+            if fmt.is_null() {
+                free_avio(avio_ctx);
+                libc::free(io_ctx as *mut libc::c_void);
+                close_fd(fd);
+                return Err(ffmpeg_next::Error::Bug);
+            }
             (*fmt).pb = avio_ctx;
             (*fmt).flags |= 0x0080;
             (*fmt).probesize = 32 * 1024 * 1024;
@@ -137,6 +172,7 @@ impl FdFormatHandle {
             {
                 free_avio(avio_ctx);
                 libc::free(io_ctx as *mut libc::c_void);
+                close_fd(fd);
                 return Err(ffmpeg_next::Error::InvalidData);
             }
 
@@ -144,6 +180,7 @@ impl FdFormatHandle {
                 avformat_close_input(&mut fmt);
                 free_avio(avio_ctx);
                 libc::free(io_ctx as *mut libc::c_void);
+                close_fd(fd);
                 return Err(ffmpeg_next::Error::InvalidData);
             }
 
@@ -155,13 +192,18 @@ impl FdFormatHandle {
         }
     }
 
-    pub fn input(&self) -> &Input { self.input.as_ref().unwrap() }
-    pub fn input_mut(&mut self) -> &mut Input { self.input.as_mut().unwrap() }
-    pub fn take_input(&mut self) -> Option<Input> { self.input.take() }
+    pub fn input(&self) -> Option<&Input> {
+        self.input.as_ref()
+    }
+    pub fn take_input(&mut self) -> Result<Input, ffmpeg_next::Error> {
+        self.input.take().ok_or(ffmpeg_next::Error::Bug)
+    }
 }
 
 unsafe fn free_avio(avio_ctx: *mut AVIOContext) {
-    if avio_ctx.is_null() { return; }
+    if avio_ctx.is_null() {
+        return;
+    }
     av_freep(&mut (*avio_ctx).buffer as *mut _ as *mut std::ffi::c_void);
     let mut c = avio_ctx;
     avio_context_free(&mut c);
@@ -173,6 +215,7 @@ impl Drop for FdFormatHandle {
         unsafe {
             free_avio(self.avio_ctx);
             if !self.io_ctx.is_null() {
+                close_fd((*self.io_ctx).fd);
                 libc::free(self.io_ctx as *mut libc::c_void);
             }
         }

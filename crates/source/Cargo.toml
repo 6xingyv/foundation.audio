@@ -11,5 +11,6 @@ crate-type = ["rlib"]
 ffmpeg-next = "8.1.0"
 ringbuf = "0.4.8"
 libc = "0.2"
+bytemuck = "1.24"
 types = { path = "../types" }
 util = { path = "../util" }

@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
 use types::{PlayMode, PlaybackSettings, PlayerState, QueueItem, SharedEngineState, TrackMetadata};
+use util::fd_io::{close_fd, duplicate_fd};
 use util::log_i;
 
 const TAG: &str = "mf-engine";
@@ -115,10 +116,9 @@ impl PlaybackEngine {
     /// Ownership: engine dups the fd and stores the duped copy.
     /// Callers may close their fd immediately after this returns.
     pub fn add_to_queue_fd(&self, fd: i32) -> bool {
-        let duped = unsafe { libc::dup(fd) };
-        if duped < 0 {
+        let Ok(duped) = duplicate_fd(fd) else {
             return false;
-        }
+        };
         self.queue.lock().unwrap().add_fd(duped);
         true
     }
@@ -127,9 +127,7 @@ impl PlaybackEngine {
         let mut q = self.queue.lock().unwrap();
         for item in q.drain() {
             if let QueueItem::Fd(fd) = item {
-                unsafe {
-                    libc::close(fd);
-                }
+                close_fd(fd);
             }
         }
     }
@@ -258,10 +256,9 @@ impl PlaybackEngine {
     }
 
     pub fn play_fd(&self, fd: i32) -> bool {
-        let duped = unsafe { libc::dup(fd) };
-        if duped < 0 {
+        let Ok(duped) = duplicate_fd(fd) else {
             return false;
-        }
+        };
         self.clear_queue();
         {
             let mut q = self.queue.lock().unwrap();
@@ -495,13 +492,7 @@ fn open_source_for_item(
 ) -> Result<(AudioSource, TrackMetadata), ffmpeg_next::Error> {
     match item {
         QueueItem::Path(p) => AudioSource::open_path(p),
-        QueueItem::Fd(fd) => {
-            let dup_fd = unsafe { libc::dup(*fd) };
-            if dup_fd < 0 {
-                return Err(ffmpeg_next::Error::Bug);
-            }
-            AudioSource::open_fd(dup_fd)
-        }
+        QueueItem::Fd(fd) => AudioSource::open_fd(*fd),
     }
 }
 
