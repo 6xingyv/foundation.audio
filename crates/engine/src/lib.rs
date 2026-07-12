@@ -8,7 +8,7 @@
 use queue::Queue;
 use renderer::{AudioOutput, Renderer, ReplayGainRecipe};
 use ringbuf::HeapRb;
-use ringbuf::traits::{Consumer, Split};
+use ringbuf::traits::{Observer, Split};
 use source::AudioSource;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
