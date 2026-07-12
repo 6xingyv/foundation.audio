@@ -1,35 +1,66 @@
-$NDK_PATH = "C:\Environments\Android\SDK\ndk\29.0.14206865"
-$LLVM_BIN = "$NDK_PATH\toolchains\llvm\prebuilt\windows-x86_64\bin"
-$env:PATH = "$LLVM_BIN;$env:PATH"
-$env:LIBCLANG_PATH = "$LLVM_BIN"
+$ErrorActionPreference = "Stop"
+
+$projectRoot = $PSScriptRoot
+$sdkRoot = if ($env:ANDROID_SDK_ROOT) {
+    $env:ANDROID_SDK_ROOT
+} elseif ($env:ANDROID_HOME) {
+    $env:ANDROID_HOME
+} else {
+    "C:\Environments\Android\SDK"
+}
+
+$ndkPath = if ($env:ANDROID_NDK_HOME) {
+    $env:ANDROID_NDK_HOME
+} elseif ($env:ANDROID_NDK_ROOT) {
+    $env:ANDROID_NDK_ROOT
+} else {
+    $ndkRoot = Join-Path $sdkRoot "ndk"
+    $latestNdk = Get-ChildItem -LiteralPath $ndkRoot -Directory |
+        Sort-Object { [version]$_.Name } -Descending |
+        Select-Object -First 1
+    if (-not $latestNdk) {
+        throw "Android NDK not found under $ndkRoot"
+    }
+    $latestNdk.FullName
+}
+
+$llvmBin = Join-Path $ndkPath "toolchains\llvm\prebuilt\windows-x86_64\bin"
+if (-not (Test-Path -LiteralPath $llvmBin)) {
+    throw "Android LLVM toolchain not found at $llvmBin"
+}
+
+$env:PATH = "$llvmBin;$env:PATH"
+$env:LIBCLANG_PATH = $llvmBin
+
 $targets = @(
-     @{target="aarch64-linux-android"; abi="arm64-v8a"},
-     @{target="armv7-linux-androideabi"; abi="armeabi-v7a"},
-     @{target="x86_64-linux-android"; abi="x86_64"}
+    @{ target = "aarch64-linux-android"; abi = "arm64-v8a" },
+    @{ target = "armv7-linux-androideabi"; abi = "armeabi-v7a" },
+    @{ target = "x86_64-linux-android"; abi = "x86_64" }
 )
-foreach ($t in $targets) {
-     $current_abi = $t.abi
-     $current_target = $t.target
-     Write-Host ">>> 正在编译 ABI: $current_abi ($current_target)..." -ForegroundColor Cyan
 
-     # 设置当前 ABI 对应的 FFmpeg 路径
-     $env:FFMPEG_DIR = "E:\mocha\accompanist\music-foundation\ffmpeg-android-build\$current_abi"
+Push-Location $projectRoot
+try {
+    foreach ($entry in $targets) {
+        $abi = $entry.abi
+        $target = $entry.target
+        $ffmpegDir = Join-Path $projectRoot "ffmpeg-android-build\$abi"
+        if (-not (Test-Path -LiteralPath $ffmpegDir)) {
+            throw "FFmpeg Android build not found at $ffmpegDir"
+        }
+        $env:FFMPEG_DIR = $ffmpegDir
 
-     # 执行编译 (去掉了过滤，以便看到错误原因)
-     cargo ndk -t $current_target --platform 26 build --release --package jni-bridge
+        Write-Host ">>> Building $abi ($target)..." -ForegroundColor Cyan
+        cargo ndk -t $target --platform 29 build --release --package jni-bridge
+        if ($LASTEXITCODE -ne 0) {
+            throw "Rust Android build failed for $abi"
+        }
 
-     # 检查上一步 Cargo 命令是否成功执行
-     if ($?) {
-         $src = "E:\mocha\accompanist\music-foundation\target\$current_target\release\libjni_bridge.so"
-         $dst = "E:\mocha\accompanist\music-foundation\jniLibs\$current_abi"
-
-         # 确保目标目录存在
-         if (!(Test-Path $dst)) { New-Item -ItemType Directory -Path $dst -Force | Out-Null }
-
-         Copy-Item $src $dst -Force
-         Write-Host "OK: $current_abi 编译并拷贝完成`n" -ForegroundColor Green
-     } else {
-         Write-Host "ERROR: $current_abi 编译失败，请检查上方日志！`n" -ForegroundColor Red
-         break
-     }
+        $source = Join-Path $projectRoot "target\$target\release\libjni_bridge.so"
+        $destination = Join-Path $projectRoot "jniLibs\$abi"
+        New-Item -ItemType Directory -Path $destination -Force | Out-Null
+        Copy-Item -LiteralPath $source -Destination $destination -Force
+        Write-Host "OK: copied $abi/libjni_bridge.so" -ForegroundColor Green
+    }
+} finally {
+    Pop-Location
 }
