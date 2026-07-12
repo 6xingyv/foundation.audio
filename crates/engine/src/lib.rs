@@ -6,18 +6,16 @@
 //! or ffmpeg.
 
 use queue::Queue;
-use renderer::{AudioOutput, CrossfadeRecipe, ReplayGainRecipe, Renderer};
-use source::AudioSource;
-use types::{
-    PlaybackSettings, PlayMode, PlayerState, QueueItem, SharedEngineState, TrackMetadata,
-};
-use util::log_i;
-use ringbuf::traits::Split;
+use renderer::{AudioOutput, CrossfadeRecipe, Renderer, ReplayGainRecipe};
 use ringbuf::HeapRb;
+use ringbuf::traits::{Consumer, Split};
+use source::AudioSource;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
+use types::{PlayMode, PlaybackSettings, PlayerState, QueueItem, SharedEngineState, TrackMetadata};
+use util::log_i;
 
 const TAG: &str = "mf-engine";
 
@@ -71,7 +69,11 @@ impl PlaybackEngine {
     }
 
     pub fn queue_index(&self) -> Option<i32> {
-        self.queue.lock().unwrap().current_index.map(|i| i as i32)
+        self.queue
+            .lock()
+            .unwrap()
+            .current_index()
+            .and_then(|index| i32::try_from(index).ok())
     }
 
     pub fn queue_len(&self) -> usize {
@@ -114,60 +116,95 @@ impl PlaybackEngine {
     /// Callers may close their fd immediately after this returns.
     pub fn add_to_queue_fd(&self, fd: i32) -> bool {
         let duped = unsafe { libc::dup(fd) };
-        if duped < 0 { return false; }
+        if duped < 0 {
+            return false;
+        }
         self.queue.lock().unwrap().add_fd(duped);
         true
     }
 
     pub fn clear_queue(&self) {
         let mut q = self.queue.lock().unwrap();
-        for item in q.items.drain(..) {
+        for item in q.drain() {
             if let QueueItem::Fd(fd) = item {
-                unsafe { libc::close(fd); }
+                unsafe {
+                    libc::close(fd);
+                }
             }
         }
-        q.current_index = None;
     }
 
     pub fn set_queue_index(&self, index: usize) -> bool {
-        let item = {
+        let (previous, item) = {
             let mut q = self.queue.lock().unwrap();
-            if index >= q.items.len() { return false; }
+            let previous = q.current_index();
+            let Some(item) = q.get(index).cloned() else {
+                return false;
+            };
             q.set_current_index(index);
-            q.items[index].clone()
+            (previous, item)
         };
-        self.start_playback(item)
+        if self.start_playback(item) {
+            true
+        } else {
+            self.queue.lock().unwrap().restore_current_index(previous);
+            false
+        }
     }
 
     pub fn skip_next(&self) -> bool {
         let mode = self.play_mode();
-        let item = self.queue.lock().unwrap().next(mode);
+        let (previous, item) = {
+            let mut queue = self.queue.lock().unwrap();
+            (queue.current_index(), queue.next(mode))
+        };
         match item {
-            Some(it) => self.start_playback(it),
+            Some(item) if self.start_playback(item) => true,
+            Some(_) => {
+                self.queue.lock().unwrap().restore_current_index(previous);
+                false
+            }
             None => false,
         }
     }
 
     pub fn skip_previous(&self) -> bool {
         let mode = self.play_mode();
-        let item = self.queue.lock().unwrap().previous(mode);
+        let (previous, item) = {
+            let mut queue = self.queue.lock().unwrap();
+            (queue.current_index(), queue.previous(mode))
+        };
         match item {
-            Some(it) => self.start_playback(it),
+            Some(item) if self.start_playback(item) => true,
+            Some(_) => {
+                self.queue.lock().unwrap().restore_current_index(previous);
+                false
+            }
             None => false,
         }
     }
 
     pub fn pause(&self) {
+        if !matches!(self.state(), PlayerState::Playing | PlayerState::Buffering) {
+            return;
+        }
         if let Some(out) = self.output.lock().unwrap().as_ref() {
-            if let Ok(mut r) = out.renderer.lock() { r.is_paused = true; }
+            if let Ok(mut r) = out.renderer.lock() {
+                r.is_paused = true;
+            }
         }
         *self.state.write().unwrap() = PlayerState::Paused;
         self.shared_state.is_paused.store(1, Ordering::Relaxed);
     }
 
     pub fn resume(&self) {
+        if self.state() != PlayerState::Paused || self.current_session.lock().unwrap().is_none() {
+            return;
+        }
         if let Some(out) = self.output.lock().unwrap().as_ref() {
-            if let Ok(mut r) = out.renderer.lock() { r.is_paused = false; }
+            if let Ok(mut r) = out.renderer.lock() {
+                r.is_paused = false;
+            }
         }
         *self.state.write().unwrap() = PlayerState::Playing;
         self.shared_state.is_paused.store(0, Ordering::Relaxed);
@@ -184,8 +221,10 @@ impl PlaybackEngine {
             }
         }
         *self.state.write().unwrap() = PlayerState::Stopped;
+        *self.current_metadata.write().unwrap() = None;
         self.shared_state.is_paused.store(1, Ordering::Relaxed);
         self.shared_state.current_frame.store(0, Ordering::Relaxed);
+        self.shared_state.duration_ms.store(0, Ordering::Relaxed);
     }
 
     pub fn is_playing(&self) -> bool {
@@ -199,6 +238,15 @@ impl PlaybackEngine {
             Some(it) => it.clone(),
             None => return false,
         };
+        let duration_ms = self
+            .current_metadata()
+            .map(|metadata| metadata.duration_ms)
+            .unwrap_or(0);
+        let position_ms = if duration_ms > 0 {
+            position_ms.min(duration_ms)
+        } else {
+            position_ms
+        };
         self.start_playback_at(item, position_ms)
     }
 
@@ -211,7 +259,9 @@ impl PlaybackEngine {
 
     pub fn play_fd(&self, fd: i32) -> bool {
         let duped = unsafe { libc::dup(fd) };
-        if duped < 0 { return false; }
+        if duped < 0 {
+            return false;
+        }
         self.clear_queue();
         {
             let mut q = self.queue.lock().unwrap();
@@ -226,8 +276,12 @@ impl PlaybackEngine {
     }
 
     fn start_playback_at(&self, item: QueueItem, seek_ms: u64) -> bool {
-        log_i!(TAG, "start_playback_at: item={:?}, seek_ms={}", &item, seek_ms);
-        self.cancel_current_session();
+        log_i!(
+            TAG,
+            "start_playback_at: item={:?}, seek_ms={}",
+            &item,
+            seek_ms
+        );
 
         let (mut source, mut metadata) = match open_source_for_item(&item) {
             Ok(v) => v,
@@ -238,8 +292,9 @@ impl PlaybackEngine {
         };
 
         let mut out_guard = self.output.lock().unwrap();
-        if out_guard.is_none() || out_guard.as_ref().unwrap().sample_rate != metadata.sample_rate {
-            match AudioOutput::new(Some(metadata.sample_rate)) {
+        if out_guard.is_none() {
+            let preferred_rate = (metadata.sample_rate > 0).then_some(metadata.sample_rate);
+            match AudioOutput::new(preferred_rate) {
                 Ok(o) => *out_guard = Some(o),
                 Err(e) => {
                     log_i!(TAG, "AudioOutput::new failed: {:?}", e);
@@ -253,13 +308,22 @@ impl PlaybackEngine {
         metadata.sample_rate = sample_rate;
         metadata.channels = channels;
 
-        if seek_ms > 0 {
-            let _ = source.seek_to_ms(seek_ms);
+        if seek_ms > 0 && source.seek_to_ms(seek_ms).is_err() {
+            log_i!(TAG, "start_playback_at: seek failed");
+            return false;
         }
         source.set_targets(sample_rate, channels);
 
-        let cap = (sample_rate * channels as u32 * 10) as usize;
+        let cap = playback_buffer_capacity(sample_rate, channels);
         let (mut prod, cons) = HeapRb::<f32>::new(cap).split();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let generation = self.session_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let session = Arc::new(TrackSession::new(generation, cancel, metadata.duration_ms));
+
+        // Keep the old track alive until the replacement has opened and the
+        // output path is ready. Failed switches therefore leave playback intact.
+        self.cancel_current_session();
 
         {
             let mut r = out.renderer.lock().unwrap();
@@ -274,25 +338,27 @@ impl PlaybackEngine {
             r.current_frame = (seek_ms * sample_rate as u64) / 1000;
         }
 
-        let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_dec = cancel.clone();
+        let cancel_dec = session.cancel_handle();
+        let decode_session = session.clone();
         thread::spawn(move || {
             let _ = source.decode_and_push(&mut prod, cancel_dec);
+            decode_session.mark_decoder_done();
         });
 
         *self.current_metadata.write().unwrap() = Some(metadata.clone());
         *self.state.write().unwrap() = PlayerState::Playing;
 
-        self.shared_state.sample_rate.store(sample_rate, Ordering::Relaxed);
-        self.shared_state.duration_ms.store(metadata.duration_ms, Ordering::Relaxed);
+        self.shared_state
+            .sample_rate
+            .store(sample_rate, Ordering::Relaxed);
+        self.shared_state
+            .duration_ms
+            .store(metadata.duration_ms, Ordering::Relaxed);
         self.shared_state.is_paused.store(0, Ordering::Relaxed);
-        self.shared_state.current_frame.store(
-            (seek_ms * sample_rate as u64) / 1000,
-            Ordering::Relaxed,
-        );
+        self.shared_state
+            .current_frame
+            .store((seek_ms * sample_rate as u64) / 1000, Ordering::Relaxed);
 
-        let generation = self.session_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        let session = Arc::new(TrackSession::new(generation, cancel, metadata.duration_ms));
         *self.current_session.lock().unwrap() = Some(session.clone());
 
         let renderer = out.renderer.clone();
@@ -320,18 +386,32 @@ impl PlaybackEngine {
             let duration_ms = session.duration_ms;
             let duration_frames = (duration_ms * sample_rate as u64) / 1000;
             let mut triggered_crossfade = false;
-            let mut triggered_end = false;
 
             loop {
-                if session.is_cancelled() { break; }
+                if session.is_cancelled() {
+                    break;
+                }
 
-                let (current_f, is_paused) = {
+                let (current_f, is_paused, lead_is_empty) = {
                     let r = renderer.lock().unwrap();
-                    (r.current_frame, r.is_paused)
+                    (
+                        r.current_frame,
+                        r.is_paused,
+                        r.lead_consumer
+                            .as_ref()
+                            .map(Consumer::is_empty)
+                            .unwrap_or(true),
+                    )
                 };
 
-                engine.shared_state.current_frame.store(current_f, Ordering::Relaxed);
-                engine.shared_state.is_paused.store(is_paused as u32, Ordering::Relaxed);
+                engine
+                    .shared_state
+                    .current_frame
+                    .store(current_f, Ordering::Relaxed);
+                engine
+                    .shared_state
+                    .is_paused
+                    .store(is_paused as u32, Ordering::Relaxed);
 
                 if is_paused {
                     thread::sleep(Duration::from_millis(100));
@@ -343,18 +423,22 @@ impl PlaybackEngine {
                     let cross_start_frame = ((duration_ms - xfade_ms) * sample_rate as u64) / 1000;
                     if current_f >= cross_start_frame && !triggered_crossfade {
                         triggered_crossfade = true;
-                        engine.trigger_crossfade(
+                        if engine.trigger_crossfade(
                             &session,
                             &renderer,
                             sample_rate,
                             channels,
                             cross_start_frame,
                             xfade_ms,
-                        );
-                        break;
+                        ) {
+                            break;
+                        }
                     }
-                } else if current_f >= duration_frames && !triggered_end {
-                    triggered_end = true;
+                }
+
+                let reached_declared_end = duration_ms > 0 && current_f >= duration_frames;
+                let drained_after_decode = session.is_decoder_done() && lead_is_empty;
+                if reached_declared_end || drained_after_decode {
                     engine.advance_at_end(&session);
                     break;
                 }
@@ -372,7 +456,7 @@ impl PlaybackEngine {
         channels: u16,
         cross_start_frame: u64,
         xfade_ms: u64,
-    ) {
+    ) -> bool {
         orchestration::trigger_crossfade(
             self,
             session,
@@ -381,16 +465,27 @@ impl PlaybackEngine {
             channels,
             cross_start_frame,
             xfade_ms,
-        );
+        )
     }
 
     fn advance_at_end(&self, session: &Arc<TrackSession>) {
-        if session.is_cancelled() { return; }
+        if session.is_cancelled() {
+            return;
+        }
         let mode = self.play_mode();
-        let next = self.queue.lock().unwrap().next(mode);
+        let (previous, next) = {
+            let mut queue = self.queue.lock().unwrap();
+            (queue.current_index(), queue.next(mode))
+        };
         match next {
-            Some(it) => { self.start_playback(it); }
-            None => { self.stop(); }
+            Some(item) if self.start_playback(item) => {}
+            Some(_) => {
+                self.queue.lock().unwrap().restore_current_index(previous);
+                self.stop();
+            }
+            None => {
+                self.stop();
+            }
         }
     }
 }
@@ -402,8 +497,17 @@ fn open_source_for_item(
         QueueItem::Path(p) => AudioSource::open_path(p),
         QueueItem::Fd(fd) => {
             let dup_fd = unsafe { libc::dup(*fd) };
-            if dup_fd < 0 { return Err(ffmpeg_next::Error::Bug); }
+            if dup_fd < 0 {
+                return Err(ffmpeg_next::Error::Bug);
+            }
             AudioSource::open_fd(dup_fd)
         }
     }
+}
+
+fn playback_buffer_capacity(sample_rate: u32, channels: u16) -> usize {
+    (sample_rate as usize)
+        .saturating_mul(channels.max(1) as usize)
+        .saturating_mul(10)
+        .max(1024)
 }
