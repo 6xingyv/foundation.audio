@@ -22,6 +22,13 @@ fn errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
+fn errno_or_eio() -> i32 {
+    match errno() {
+        0 => libc::EIO,
+        error => error,
+    }
+}
+
 /// Duplicates a borrowed POSIX file descriptor.
 pub fn duplicate_fd(fd: i32) -> Result<i32, std::io::Error> {
     let duplicate = unsafe { libc::dup(fd) };
@@ -46,11 +53,14 @@ unsafe extern "C" fn fd_read_packet(
     buf: *mut u8,
     buf_size: i32,
 ) -> i32 {
+    if opaque.is_null() || buf.is_null() || buf_size <= 0 {
+        return -libc::EINVAL;
+    }
     let ctx = unsafe { &*(opaque as *const FdIOContext) };
     loop {
         let n = unsafe { libc::read(ctx.fd, buf as *mut libc::c_void, buf_size as usize) };
         if n < 0 {
-            let err = errno();
+            let err = errno_or_eio();
             if err == libc::EINTR {
                 continue;
             }
@@ -64,17 +74,20 @@ unsafe extern "C" fn fd_read_packet(
 }
 
 unsafe extern "C" fn fd_seek(opaque: *mut std::ffi::c_void, offset: i64, whence: i32) -> i64 {
+    if opaque.is_null() {
+        return -(libc::EINVAL as i64);
+    }
     let ctx = unsafe { &*(opaque as *const FdIOContext) };
 
     if whence == AVSEEK_SIZE {
-        return if ctx.file_size >= 0 {
-            ctx.file_size - ctx.start_pos
-        } else {
-            -1
-        };
+        return ctx
+            .file_size
+            .checked_sub(ctx.start_pos)
+            .filter(|&size| size >= 0)
+            .unwrap_or(-(libc::ENOSYS as i64));
     }
     if ctx.file_size < 0 {
-        return -1;
+        return -(libc::ENOSYS as i64);
     }
 
     let safe_whence = whence & !AVSEEK_FORCE;
@@ -83,20 +96,40 @@ unsafe extern "C" fn fd_seek(opaque: *mut std::ffi::c_void, offset: i64, whence:
         libc::SEEK_CUR => {
             let cur = unsafe { libc::lseek64(ctx.fd, 0, libc::SEEK_CUR) };
             if cur < 0 {
-                return -1;
+                return -(errno_or_eio() as i64);
             }
-            cur + offset
+            let Some(logical_current) = cur.checked_sub(ctx.start_pos) else {
+                return -(libc::EINVAL as i64);
+            };
+            let Some(target) = logical_current.checked_add(offset) else {
+                return -(libc::EOVERFLOW as i64);
+            };
+            target
         }
-        libc::SEEK_END => ctx.file_size + offset,
-        _ => return -1,
+        libc::SEEK_END => {
+            let Some(logical_size) = ctx.file_size.checked_sub(ctx.start_pos) else {
+                return -(libc::EINVAL as i64);
+            };
+            let Some(target) = logical_size.checked_add(offset) else {
+                return -(libc::EOVERFLOW as i64);
+            };
+            target
+        }
+        _ => return -(libc::EINVAL as i64),
     };
 
-    let final_pos = ctx.start_pos + target;
+    if target < 0 {
+        return -(libc::EINVAL as i64);
+    }
+    let Some(final_pos) = ctx.start_pos.checked_add(target) else {
+        return -(libc::EOVERFLOW as i64);
+    };
     let res = unsafe { libc::lseek64(ctx.fd, final_pos, libc::SEEK_SET) };
     if res < 0 {
-        return -(errno() as i64);
+        return -(errno_or_eio() as i64);
     }
-    res - ctx.start_pos
+    res.checked_sub(ctx.start_pos)
+        .unwrap_or(-(libc::EIO as i64))
 }
 
 /// Owns the ffmpeg-side allocations for a fd-backed Input.
