@@ -13,16 +13,14 @@ use types::PlayerState;
 use util::log_i;
 
 pub struct TrackSession {
-    pub generation: u64,
     pub duration_ms: u64,
     cancel: Arc<AtomicBool>,
     decoder_done: AtomicBool,
 }
 
 impl TrackSession {
-    pub fn new(generation: u64, cancel: Arc<AtomicBool>, duration_ms: u64) -> Self {
+    pub fn new(cancel: Arc<AtomicBool>, duration_ms: u64) -> Self {
         Self {
-            generation,
             duration_ms,
             cancel,
             decoder_done: AtomicBool::new(false),
@@ -89,12 +87,7 @@ pub(crate) fn trigger_crossfade(
     let (mut prod_b, cons_b) = HeapRb::<f32>::new(cap).split();
 
     let xfade_cancel = Arc::new(AtomicBool::new(false));
-    let new_gen = engine.session_gen.fetch_add(1, Ordering::AcqRel) + 1;
-    let new_session = Arc::new(TrackSession::new(
-        new_gen,
-        xfade_cancel.clone(),
-        meta_b.duration_ms,
-    ));
+    let new_session = Arc::new(TrackSession::new(xfade_cancel.clone(), meta_b.duration_ms));
     let xfade_cancel_dec = xfade_cancel.clone();
     let decode_session = new_session.clone();
     thread::spawn(move || {

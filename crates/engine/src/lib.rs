@@ -10,7 +10,7 @@ use renderer::{AudioOutput, Renderer, ReplayGainRecipe};
 use ringbuf::HeapRb;
 use ringbuf::traits::{Observer, Split};
 use source::AudioSource;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
@@ -34,7 +34,6 @@ pub struct PlaybackEngine {
     pub(crate) current_session: Mutex<Option<Arc<TrackSession>>>,
     pub(crate) shared_state: Arc<SharedEngineState>,
     pub(crate) state: RwLock<PlayerState>,
-    pub(crate) session_gen: AtomicU64,
     self_weak: Mutex<Option<std::sync::Weak<PlaybackEngine>>>,
 }
 
@@ -48,7 +47,6 @@ impl PlaybackEngine {
             current_session: Mutex::new(None),
             shared_state: Arc::new(SharedEngineState::new()),
             state: RwLock::new(PlayerState::Stopped),
-            session_gen: AtomicU64::new(0),
             self_weak: Mutex::new(None),
         });
         *engine.self_weak.lock().unwrap() = Some(Arc::downgrade(&engine));
@@ -335,8 +333,7 @@ impl PlaybackEngine {
         let (mut prod, cons) = HeapRb::<f32>::new(cap).split();
 
         let cancel = Arc::new(AtomicBool::new(false));
-        let generation = self.session_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        let session = Arc::new(TrackSession::new(generation, cancel, metadata.duration_ms));
+        let session = Arc::new(TrackSession::new(cancel, metadata.duration_ms));
 
         // Keep the old track alive until the replacement has opened and the
         // output path is ready. Failed switches therefore leave playback intact.

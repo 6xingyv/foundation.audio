@@ -25,7 +25,7 @@ fn jboolean(value: bool) -> jboolean {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_init(
-    mut env: JNIEnv,
+    env: JNIEnv,
     _class: JClass,
     context: JObject,
 ) {
