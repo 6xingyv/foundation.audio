@@ -67,7 +67,6 @@ pub const MAX_CROSSFADE_DURATION_MS: u32 = 60_000;
 #[derive(Debug, Clone)]
 pub struct PlaybackSettings {
     pub crossfade_duration_ms: u32,
-    pub analysis_enabled: bool,
     pub replay_gain_enabled: bool,
     pub play_mode: PlayMode,
 }
@@ -76,7 +75,6 @@ impl Default for PlaybackSettings {
     fn default() -> Self {
         Self {
             crossfade_duration_ms: 5000,
-            analysis_enabled: false,
             replay_gain_enabled: false,
             play_mode: PlayMode::None,
         }
@@ -90,8 +88,6 @@ pub struct SharedEngineState {
     pub sample_rate: AtomicU32,
     pub is_paused: AtomicU32,
     pub duration_ms: AtomicU64,
-    pub rms_level: AtomicU32,
-    pub peak_level: AtomicU32,
 }
 
 impl SharedEngineState {
@@ -101,8 +97,6 @@ impl SharedEngineState {
             sample_rate: AtomicU32::new(44100),
             is_paused: AtomicU32::new(1),
             duration_ms: AtomicU64::new(0),
-            rms_level: AtomicU32::new(0),
-            peak_level: AtomicU32::new(0),
         }
     }
 }

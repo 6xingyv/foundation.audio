@@ -188,15 +188,6 @@ pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_setCross
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_setAnalysisEnabled(
-    _env: JNIEnv,
-    _class: JClass,
-    enabled: jboolean,
-) {
-    engine().set_analysis_enabled(enabled != 0);
-}
-
-#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_setReplayGainEnabled(
     _env: JNIEnv,
     _class: JClass,

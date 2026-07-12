@@ -53,7 +53,6 @@ object AudioEngine {
     /** Configure crossfade duration; valid values are 0..60,000 ms. */
     external fun setCrossfadeDuration(durationMs: Int): Boolean
 
-    external fun setAnalysisEnabled(enabled: Boolean)
     external fun setReplayGainEnabled(enabled: Boolean)
 
     /** Prefer this typed overload in application code. */

@@ -106,10 +106,6 @@ impl PlaybackEngine {
         self.settings.write().unwrap().replay_gain_enabled = enabled;
     }
 
-    pub fn set_analysis_enabled(&self, enabled: bool) {
-        self.settings.write().unwrap().analysis_enabled = enabled;
-    }
-
     pub fn state(&self) -> PlayerState {
         *self.state.read().unwrap()
     }
