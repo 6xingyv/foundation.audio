@@ -17,7 +17,7 @@ pub fn build_from_input(format_ctx: &Input, decoder_ctx: &Audio) -> TrackMetadat
         },
         sample_rate: decoder_ctx.rate(),
         channels: decoder_ctx.channels() as u16,
-        bit_rate: decoder_ctx.bit_rate() as u32,
+        bit_rate: decoder_ctx.bit_rate().min(u32::MAX as usize) as u32,
         ..Default::default()
     };
 
@@ -46,6 +46,25 @@ pub fn build_from_input(format_ctx: &Input, decoder_ctx: &Audio) -> TrackMetadat
         .or_else(|| dict.get("lyrics"))
         .or_else(|| dict.get("lyrics-eng"))
         .map(|v| v.to_string());
+    metadata.replay_gain_db = dict
+        .get("REPLAYGAIN_TRACK_GAIN")
+        .or_else(|| dict.get("replaygain_track_gain"))
+        .and_then(parse_replay_gain_db)
+        .or_else(|| {
+            dict.get("R128_TRACK_GAIN")
+                .or_else(|| dict.get("r128_track_gain"))
+                .and_then(parse_r128_gain_db)
+        })
+        .or_else(|| {
+            dict.get("REPLAYGAIN_ALBUM_GAIN")
+                .or_else(|| dict.get("replaygain_album_gain"))
+                .and_then(parse_replay_gain_db)
+        })
+        .or_else(|| {
+            dict.get("R128_ALBUM_GAIN")
+                .or_else(|| dict.get("r128_album_gain"))
+                .and_then(parse_r128_gain_db)
+        });
 
     for s in format_ctx.streams() {
         if !s
@@ -70,6 +89,21 @@ pub fn build_from_input(format_ctx: &Input, decoder_ctx: &Audio) -> TrackMetadat
     metadata
 }
 
+fn parse_replay_gain_db(value: &str) -> Option<f32> {
+    let gain = value
+        .trim()
+        .split_ascii_whitespace()
+        .next()?
+        .parse::<f32>()
+        .ok()?;
+    gain.is_finite().then_some(gain)
+}
+
+fn parse_r128_gain_db(value: &str) -> Option<f32> {
+    let gain_q7_8 = value.trim().parse::<i32>().ok()?;
+    Some(gain_q7_8 as f32 / 256.0)
+}
+
 pub fn probe_from_input(format_ctx: &Input) -> Result<TrackMetadata, ffmpeg_next::Error> {
     let stream = format_ctx
         .streams()
@@ -89,4 +123,24 @@ pub fn probe_path<P: AsRef<Path>>(path: P) -> Result<TrackMetadata, ffmpeg_next:
 pub fn probe_fd(fd: i32) -> Result<TrackMetadata, ffmpeg_next::Error> {
     let handle = FdFormatHandle::open(fd)?;
     probe_from_input(handle.input().ok_or(ffmpeg_next::Error::Bug)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_replay_gain_values() {
+        assert_eq!(parse_replay_gain_db("-7.25 dB"), Some(-7.25));
+        assert_eq!(parse_replay_gain_db("3"), Some(3.0));
+        assert_eq!(parse_replay_gain_db("NaN dB"), None);
+        assert_eq!(parse_replay_gain_db(""), None);
+    }
+
+    #[test]
+    fn parses_r128_q7_8_values() {
+        assert_eq!(parse_r128_gain_db("-512"), Some(-2.0));
+        assert_eq!(parse_r128_gain_db("256"), Some(1.0));
+        assert_eq!(parse_r128_gain_db("invalid"), None);
+    }
 }
