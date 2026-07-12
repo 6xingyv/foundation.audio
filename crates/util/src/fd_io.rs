@@ -16,6 +16,7 @@ struct FdIOContext {
     fd: i32,
     file_size: i64,
     start_pos: i64,
+    position: i64,
 }
 
 fn errno() -> i32 {
@@ -56,9 +57,24 @@ unsafe extern "C" fn fd_read_packet(
     if opaque.is_null() || buf.is_null() || buf_size <= 0 {
         return -libc::EINVAL;
     }
-    let ctx = unsafe { &*(opaque as *const FdIOContext) };
+    let ctx = unsafe { &mut *(opaque as *mut FdIOContext) };
     loop {
-        let n = unsafe { libc::read(ctx.fd, buf as *mut libc::c_void, buf_size as usize) };
+        let Some(absolute_pos) = ctx.start_pos.checked_add(ctx.position) else {
+            return -libc::EOVERFLOW;
+        };
+        // dup(2) descriptors share an open-file description and therefore a
+        // kernel file offset. Queue replay, seek and crossfade can have two
+        // decoders open on the same item, so using read/lseek here lets one
+        // decoder move the other's cursor. pread keeps the queue fd immutable;
+        // each AVIOContext advances only its own logical position.
+        let n = unsafe {
+            libc::pread64(
+                ctx.fd,
+                buf as *mut libc::c_void,
+                buf_size as usize,
+                absolute_pos,
+            )
+        };
         if n < 0 {
             let err = errno_or_eio();
             if err == libc::EINTR {
@@ -69,6 +85,10 @@ unsafe extern "C" fn fd_read_packet(
         if n == 0 {
             return ffmpeg_next::ffi::AVERROR_EOF;
         }
+        ctx.position = match ctx.position.checked_add(n as i64) {
+            Some(position) => position,
+            None => return -libc::EOVERFLOW,
+        };
         return n as i32;
     }
 }
@@ -77,7 +97,7 @@ unsafe extern "C" fn fd_seek(opaque: *mut std::ffi::c_void, offset: i64, whence:
     if opaque.is_null() {
         return -(libc::EINVAL as i64);
     }
-    let ctx = unsafe { &*(opaque as *const FdIOContext) };
+    let ctx = unsafe { &mut *(opaque as *mut FdIOContext) };
 
     if whence == AVSEEK_SIZE {
         return ctx
@@ -94,14 +114,7 @@ unsafe extern "C" fn fd_seek(opaque: *mut std::ffi::c_void, offset: i64, whence:
     let target = match safe_whence {
         libc::SEEK_SET => offset,
         libc::SEEK_CUR => {
-            let cur = unsafe { libc::lseek64(ctx.fd, 0, libc::SEEK_CUR) };
-            if cur < 0 {
-                return -(errno_or_eio() as i64);
-            }
-            let Some(logical_current) = cur.checked_sub(ctx.start_pos) else {
-                return -(libc::EINVAL as i64);
-            };
-            let Some(target) = logical_current.checked_add(offset) else {
+            let Some(target) = ctx.position.checked_add(offset) else {
                 return -(libc::EOVERFLOW as i64);
             };
             target
@@ -121,15 +134,8 @@ unsafe extern "C" fn fd_seek(opaque: *mut std::ffi::c_void, offset: i64, whence:
     if target < 0 {
         return -(libc::EINVAL as i64);
     }
-    let Some(final_pos) = ctx.start_pos.checked_add(target) else {
-        return -(libc::EOVERFLOW as i64);
-    };
-    let res = unsafe { libc::lseek64(ctx.fd, final_pos, libc::SEEK_SET) };
-    if res < 0 {
-        return -(errno_or_eio() as i64);
-    }
-    res.checked_sub(ctx.start_pos)
-        .unwrap_or(-(libc::EIO as i64))
+    ctx.position = target;
+    target
 }
 
 /// Owns the ffmpeg-side allocations for a fd-backed Input.
@@ -147,10 +153,12 @@ impl FdFormatHandle {
         let fd = duplicate_fd(fd).map_err(|_| ffmpeg_next::Error::Bug)?;
         unsafe {
             let cur = libc::lseek64(fd, 0, libc::SEEK_CUR).max(0);
-            let size = libc::lseek64(fd, 0, libc::SEEK_END);
-            if size >= 0 {
-                libc::lseek64(fd, cur, libc::SEEK_SET);
-            }
+            let mut stat: libc::stat = std::mem::zeroed();
+            let size = if libc::fstat(fd, &mut stat) == 0 {
+                stat.st_size
+            } else {
+                -1
+            };
 
             let io_ctx = libc::malloc(std::mem::size_of::<FdIOContext>()) as *mut FdIOContext;
             if io_ctx.is_null() {
@@ -160,6 +168,7 @@ impl FdFormatHandle {
             (*io_ctx).fd = fd;
             (*io_ctx).file_size = size;
             (*io_ctx).start_pos = cur;
+            (*io_ctx).position = 0;
 
             let avio_buffer_size = 32768i32;
             let avio_buffer = av_malloc(avio_buffer_size as usize) as *mut u8;
