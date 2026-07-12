@@ -17,17 +17,16 @@ case "$(uname -s)" in
     *)          echo "Unknown host"; exit 1;;
 esac
 
-FFMPEG_VERSION="release/8.0"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FFMPEG_SOURCE_DIR="$SCRIPT_DIR/ffmpeg-src"
 FFMPEG_INSTALL_DIR="$SCRIPT_DIR/ffmpeg-android-build"
 API_LEVEL=26
 DECODERS=("flac" "mp3" "aac" "m4a" "pcm_f32le")
 
-# --- 1. Clone FFmpeg if needed ---
-if [ ! -d "$FFMPEG_SOURCE_DIR" ]; then
-    echo "--- Cloning FFmpeg $FFMPEG_VERSION ---"
-    git clone --depth 1 -b $FFMPEG_VERSION https://gitee.com/mirrors/ffmpeg.git "$FFMPEG_SOURCE_DIR"
+# --- 1. Init FFmpeg submodule if needed ---
+if [ ! -f "$FFMPEG_SOURCE_DIR/configure" ]; then
+    echo "--- Initializing FFmpeg submodule ---"
+    git submodule update --init "$FFMPEG_SOURCE_DIR"
 fi
 
 # --- 2. Build FFmpeg for Android ---

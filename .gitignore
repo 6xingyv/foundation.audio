@@ -15,7 +15,6 @@
 Thumbs.db
 
 # ffmpeg
-/ffmpeg-src/
 /ffmpeg-android-build/
 
 # Any built binaries/libraries
