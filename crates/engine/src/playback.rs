@@ -1,0 +1,299 @@
+use super::{PlaybackEngine, TAG, TrackSession};
+use renderer::AudioOutput;
+use ringbuf::HeapRb;
+use ringbuf::traits::Split;
+use source::AudioSource;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use types::{PlayerState, QueueItem, TrackMetadata};
+use util::fd_io::{close_fd, duplicate_fd};
+use util::log_i;
+
+impl PlaybackEngine {
+    pub fn pause(&self) {
+        let _transition = self.transition.lock().unwrap();
+        if !matches!(self.state(), PlayerState::Playing | PlayerState::Buffering) {
+            return;
+        }
+        if let Some(out) = self.output.lock().unwrap().as_ref() {
+            let renderer = out.renderer();
+            if let Ok(mut renderer) = renderer.lock() {
+                renderer.set_paused(true);
+            }
+        }
+        *self.state.write().unwrap() = PlayerState::Paused;
+        self.shared_state.is_paused.store(1, Ordering::Relaxed);
+    }
+
+    pub fn resume(&self) {
+        let _transition = self.transition.lock().unwrap();
+        if self.state() != PlayerState::Paused || self.current_session.lock().unwrap().is_none() {
+            return;
+        }
+        if let Some(out) = self.output.lock().unwrap().as_ref() {
+            let renderer = out.renderer();
+            if let Ok(mut renderer) = renderer.lock() {
+                renderer.set_paused(false);
+            }
+        }
+        *self.state.write().unwrap() = PlayerState::Playing;
+        self.shared_state.is_paused.store(0, Ordering::Relaxed);
+    }
+
+    pub fn stop(&self) {
+        let _transition = self.transition.lock().unwrap();
+        self.stop_locked();
+    }
+
+    pub(super) fn stop_locked(&self) {
+        self.cancel_current_session();
+        if let Some(out) = self.output.lock().unwrap().as_ref() {
+            let renderer = out.renderer();
+            if let Ok(mut renderer) = renderer.lock() {
+                renderer.stop();
+            }
+        }
+        *self.state.write().unwrap() = PlayerState::Stopped;
+        *self.current_metadata.write().unwrap() = None;
+        self.shared_state.is_paused.store(1, Ordering::Relaxed);
+        self.shared_state.current_frame.store(0, Ordering::Relaxed);
+        self.shared_state.duration_ms.store(0, Ordering::Relaxed);
+    }
+
+    pub fn is_playing(&self) -> bool {
+        matches!(self.state(), PlayerState::Playing)
+    }
+
+    /// Seek to absolute position in ms on the current track. Tears down
+    /// and rebuilds the decoder thread.
+    pub fn seek(&self, position_ms: u64) -> bool {
+        let _transition = self.transition.lock().unwrap();
+        let item = match self.queue.lock().unwrap().current() {
+            Some(it) => it.clone(),
+            None => return false,
+        };
+        let duration_ms = self
+            .current_metadata()
+            .map(|metadata| metadata.duration_ms)
+            .unwrap_or(0);
+        let position_ms = if duration_ms > 0 {
+            position_ms.min(duration_ms)
+        } else {
+            position_ms
+        };
+        self.start_playback_at_locked(item, position_ms)
+    }
+
+    pub fn play_path(&self, path: String) -> bool {
+        if path.trim().is_empty() {
+            return false;
+        }
+        let _transition = self.transition.lock().unwrap();
+        self.stop_locked();
+        self.clear_queue_locked();
+        self.queue.lock().unwrap().add_path(path.clone());
+        self.queue.lock().unwrap().set_current_index(0);
+        self.start_playback_locked(QueueItem::Path(path))
+    }
+
+    pub fn play_fd(&self, fd: i32) -> bool {
+        let Ok(duped) = duplicate_fd(fd) else {
+            return false;
+        };
+        let _transition = self.transition.lock().unwrap();
+        self.stop_locked();
+        self.clear_queue_locked();
+        {
+            let mut q = self.queue.lock().unwrap();
+            q.add_fd(duped);
+            q.set_current_index(0);
+        }
+        self.start_playback_locked(QueueItem::Fd(duped))
+    }
+
+    pub(super) fn start_playback_locked(&self, item: QueueItem) -> bool {
+        self.start_playback_at_locked_with_output(item, 0, false, false, true)
+    }
+
+    pub(super) fn start_playback_at_locked(&self, item: QueueItem, seek_ms: u64) -> bool {
+        self.start_playback_at_locked_with_output(item, seek_ms, false, false, false)
+    }
+
+    pub(super) fn start_playback_at_locked_with_output(
+        &self,
+        item: QueueItem,
+        seek_ms: u64,
+        rebuild_output: bool,
+        preserve_paused: bool,
+        new_logical_play: bool,
+    ) -> bool {
+        log_i!(
+            TAG,
+            "start_playback_at: item={:?}, seek_ms={}",
+            &item,
+            seek_ms
+        );
+
+        let (mut source, mut metadata) = match open_source_for_item(&item) {
+            Ok(v) => v,
+            Err(e) => {
+                log_i!(TAG, "start_playback_at: open failed: {:?}", e);
+                return false;
+            }
+        };
+
+        let preferred_rate = (metadata.sample_rate > 0).then_some(metadata.sample_rate);
+        // Open a replacement before disturbing the active stream. If opening
+        // the new default route fails, the current playback remains intact and
+        // the monitor retries on its next pass.
+        let mut replacement = if rebuild_output {
+            match AudioOutput::new(preferred_rate, self.shared_state.clone()) {
+                Ok(output) => Some(output),
+                Err(error) => {
+                    log_i!(TAG, "replacement AudioOutput::new failed: {:?}", error);
+                    return false;
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut out_guard = self.output.lock().unwrap();
+        if out_guard.is_none() && replacement.is_none() {
+            match AudioOutput::new(preferred_rate, self.shared_state.clone()) {
+                Ok(output) => replacement = Some(output),
+                Err(error) => {
+                    log_i!(TAG, "AudioOutput::new failed: {:?}", error);
+                    return false;
+                }
+            }
+        }
+        let replacing_output = replacement.is_some();
+        let out = replacement
+            .as_mut()
+            .or_else(|| out_guard.as_mut())
+            .expect("audio output must be available");
+        let sample_rate = out.sample_rate();
+        let channels = out.channels();
+        metadata.sample_rate = sample_rate;
+        metadata.channels = channels;
+
+        if seek_ms > 0 && source.seek_to_ms(seek_ms).is_err() {
+            log_i!(TAG, "start_playback_at: seek failed");
+            return false;
+        }
+        source.set_targets(sample_rate, channels);
+
+        let cap = playback_buffer_capacity(sample_rate, channels);
+        let (mut prod, cons) = HeapRb::<f32>::new(cap).split();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let session = Arc::new(TrackSession::new(cancel, metadata.duration_ms));
+
+        let replay_gain = if self.settings.read().unwrap().replay_gain_enabled {
+            metadata.replay_gain_db
+        } else {
+            None
+        };
+        let renderer = out.renderer();
+        renderer.lock().unwrap().begin_track(
+            cons,
+            (seek_ms * sample_rate as u64) / 1000,
+            replay_gain,
+        );
+        if replacing_output || preserve_paused {
+            // A newly opened stream starts immediately. Hold it silent until
+            // the old stream has been cancelled and dropped.
+            renderer.lock().unwrap().set_paused(true);
+        }
+
+        let cancel_dec = session.cancel_handle();
+        let decode_session = session.clone();
+        thread::spawn(move || {
+            let _ = source.decode_and_push(&mut prod, cancel_dec);
+            decode_session.mark_decoder_done();
+        });
+
+        // Keep the old track and output alive until their replacements have
+        // opened successfully. Failed route switches therefore do not stop
+        // playback.
+        self.cancel_current_session();
+        if let Some(output) = replacement.take() {
+            *out_guard = Some(output);
+        }
+        if !preserve_paused {
+            renderer.lock().unwrap().set_paused(false);
+        }
+
+        *self.current_metadata.write().unwrap() = Some(metadata.clone());
+        *self.state.write().unwrap() = if preserve_paused {
+            PlayerState::Paused
+        } else {
+            PlayerState::Playing
+        };
+
+        self.shared_state
+            .sample_rate
+            .store(sample_rate, Ordering::Relaxed);
+        self.shared_state
+            .duration_ms
+            .store(metadata.duration_ms, Ordering::Relaxed);
+        self.shared_state
+            .is_paused
+            .store(preserve_paused as u32, Ordering::Relaxed);
+        self.shared_state
+            .current_frame
+            .store((seek_ms * sample_rate as u64) / 1000, Ordering::Relaxed);
+        if new_logical_play {
+            self.shared_state
+                .playback_generation
+                .fetch_add(1, Ordering::Release);
+        }
+
+        *self.current_session.lock().unwrap() = Some(session.clone());
+
+        drop(out_guard);
+
+        self.spawn_watcher(session, renderer, sample_rate, channels);
+        true
+    }
+}
+
+impl Drop for PlaybackEngine {
+    fn drop(&mut self) {
+        if let Some(session) = self
+            .current_session
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            session.cancel();
+        }
+        let queue = self
+            .queue
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for item in queue.drain() {
+            if let QueueItem::Fd(fd) = item {
+                close_fd(fd);
+            }
+        }
+    }
+}
+
+pub(crate) fn open_source_for_item(
+    item: &QueueItem,
+) -> Result<(AudioSource, TrackMetadata), ffmpeg_next::Error> {
+    match item {
+        QueueItem::Path(p) => AudioSource::open_path(p),
+        QueueItem::Fd(fd) => AudioSource::open_fd(*fd),
+    }
+}
+
+fn playback_buffer_capacity(sample_rate: u32, channels: u16) -> usize {
+    (sample_rate as usize)
+        .saturating_mul(channels.max(1) as usize)
+        .saturating_mul(10)
+        .max(1024)
+}
