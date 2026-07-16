@@ -9,15 +9,44 @@ use types::TrackMetadata;
 use util::fd_io::FdFormatHandle;
 
 pub fn build_from_input(format_ctx: &Input, decoder_ctx: &Audio) -> TrackMetadata {
+    // Playback never exposes cover_art through getMetadata. Avoid copying a
+    // potentially multi-megabyte attached picture on the synchronous track-open
+    // path; artwork scanning remains handled by probe_from_input below.
+    let mut metadata = build_container_metadata(format_ctx, false);
+    metadata.sample_rate = decoder_ctx.rate();
+    metadata.channels = decoder_ctx.channels() as u16;
+    metadata.bit_rate = decoder_ctx.bit_rate().min(u32::MAX as usize) as u32;
+    metadata
+}
+
+/// Read tags, stream parameters and attached artwork without opening a decoder.
+/// Metadata probing must keep working for codecs that the playback build does not
+/// support (or has not loaded yet).
+fn build_probe_metadata(format_ctx: &Input) -> Result<TrackMetadata, ffmpeg_next::Error> {
+    let stream = format_ctx
+        .streams()
+        .best(ffmpeg_next::media::Type::Audio)
+        .ok_or(ffmpeg_next::Error::StreamNotFound)?;
+    let parameters = stream.parameters();
+    let mut metadata = build_container_metadata(format_ctx, true);
+    // SAFETY: parameters owns a valid AVCodecParameters for the lifetime of this
+    // scope. These scalar fields are populated by the demuxer and need no decoder.
+    unsafe {
+        let parameters = &*parameters.as_ptr();
+        metadata.sample_rate = parameters.sample_rate.max(0) as u32;
+        metadata.channels = parameters.ch_layout.nb_channels.max(0) as u16;
+        metadata.bit_rate = parameters.bit_rate.clamp(0, u32::MAX as i64) as u32;
+    }
+    Ok(metadata)
+}
+
+fn build_container_metadata(format_ctx: &Input, include_cover: bool) -> TrackMetadata {
     let mut metadata = TrackMetadata {
         duration_ms: if format_ctx.duration() > 0 {
             (format_ctx.duration() as u64) / 1000
         } else {
             0
         },
-        sample_rate: decoder_ctx.rate(),
-        channels: decoder_ctx.channels() as u16,
-        bit_rate: decoder_ctx.bit_rate().min(u32::MAX as usize) as u32,
         ..Default::default()
     };
 
@@ -66,22 +95,24 @@ pub fn build_from_input(format_ctx: &Input, decoder_ctx: &Audio) -> TrackMetadat
                 .and_then(parse_r128_gain_db)
         });
 
-    for s in format_ctx.streams() {
-        if !s
-            .disposition()
-            .contains(ffmpeg_next::format::stream::Disposition::ATTACHED_PIC)
-        {
-            continue;
-        }
-        // SAFETY: AVStream and its attached packet are owned by format_ctx and
-        // remain alive for this copy. FFmpeg guarantees `size` bytes at `data`.
-        unsafe {
-            let av_stream = s.as_ptr();
-            let packet = &(*av_stream).attached_pic;
-            if !packet.data.is_null() && packet.size > 0 {
-                let slice = std::slice::from_raw_parts(packet.data, packet.size as usize);
-                metadata.cover_art = Some(slice.to_vec());
-                break;
+    if include_cover {
+        for s in format_ctx.streams() {
+            if !s
+                .disposition()
+                .contains(ffmpeg_next::format::stream::Disposition::ATTACHED_PIC)
+            {
+                continue;
+            }
+            // SAFETY: AVStream and its attached packet are owned by format_ctx and
+            // remain alive for this copy. FFmpeg guarantees `size` bytes at `data`.
+            unsafe {
+                let av_stream = s.as_ptr();
+                let packet = &(*av_stream).attached_pic;
+                if !packet.data.is_null() && packet.size > 0 {
+                    let slice = std::slice::from_raw_parts(packet.data, packet.size as usize);
+                    metadata.cover_art = Some(slice.to_vec());
+                    break;
+                }
             }
         }
     }
@@ -105,13 +136,7 @@ fn parse_r128_gain_db(value: &str) -> Option<f32> {
 }
 
 pub fn probe_from_input(format_ctx: &Input) -> Result<TrackMetadata, ffmpeg_next::Error> {
-    let stream = format_ctx
-        .streams()
-        .best(ffmpeg_next::media::Type::Audio)
-        .ok_or(ffmpeg_next::Error::StreamNotFound)?;
-    let context = ffmpeg_next::codec::context::Context::from_parameters(stream.parameters())?;
-    let decoder_ctx = context.decoder().audio()?;
-    Ok(build_from_input(format_ctx, &decoder_ctx))
+    build_probe_metadata(format_ctx)
 }
 
 pub fn probe_path<P: AsRef<Path>>(path: P) -> Result<TrackMetadata, ffmpeg_next::Error> {

@@ -1,9 +1,16 @@
 package com.mocharealm.foundation.audio
 
 import android.content.Context
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.charset.StandardCharsets
 
 /** Process-wide entry point for the native playback engine. */
 object AudioEngine {
+    private const val METADATA_MAGIC = 0x3144464D
+    private val playbackStatusBuffer = ThreadLocal.withInitial {
+        ByteBuffer.allocateDirect(32).order(ByteOrder.LITTLE_ENDIAN)
+    }
     init {
         System.loadLibrary("jni_bridge")
     }
@@ -62,8 +69,69 @@ object AudioEngine {
     external fun setPlayMode(mode: Int): Boolean
 
     external fun getMetadata(): TrackMetadata?
-    external fun getPlaybackStatus(): PlaybackStatus?
+    external fun getDiagnosticLog(): String
+    fun getPlaybackStatus(): PlaybackStatus? {
+        val buffer = requireNotNull(playbackStatusBuffer.get())
+        buffer.clear()
+        buffer.order(ByteOrder.LITTLE_ENDIAN)
+        if (!getPlaybackStatusDirect(buffer)) return null
+        buffer.rewind()
+        return PlaybackStatus(
+            currentMs = buffer.long,
+            durationMs = buffer.long,
+            isPaused = buffer.int != 0,
+            speed = buffer.float,
+            playbackGeneration = buffer.long,
+        )
+    }
 
     /** Read tags and optional embedded cover art without starting playback. */
     external fun extractMetadataFd(fd: Int, tags: MutableMap<String, String>): ByteArray?
+
+    /** Decode one Rust-owned direct metadata buffer within its valid lifetime. */
+    fun <T> withExtractedMetadataFd(
+        fd: Int,
+        block: (tags: Map<String, String>, cover: ByteBuffer?) -> T,
+    ): T? {
+        val buffer = extractMetadataFdDirect(fd) ?: return null
+        return try {
+            buffer.order(ByteOrder.LITTLE_ENDIAN)
+            require(buffer.int == METADATA_MAGIC) { "Invalid metadata wire" }
+            val tagCount = buffer.readCount()
+            val tags = LinkedHashMap<String, String>(tagCount)
+            repeat(tagCount) {
+                tags[buffer.readString()] = buffer.readString()
+            }
+            val coverLength = buffer.readNonNegativeInt()
+            require(coverLength <= buffer.remaining()) { "Truncated metadata cover" }
+            val cover = if (coverLength > 0) {
+                buffer.slice().apply { limit(coverLength) }.asReadOnlyBuffer()
+            } else null
+            block(tags, cover)
+        } catch (_: Exception) {
+            null
+        } finally {
+            releaseMetadataBuffer(buffer)
+        }
+    }
+
+    private fun ByteBuffer.readCount(): Int = int.also {
+        require(it in 0..1_000_000) { "Invalid metadata count" }
+    }
+
+    private fun ByteBuffer.readNonNegativeInt(): Int = int.also {
+        require(it >= 0) { "Invalid metadata length" }
+    }
+
+    private fun ByteBuffer.readString(): String {
+        val length = readCount()
+        require(length <= remaining()) { "Truncated metadata string" }
+        val value = slice().apply { limit(length) }
+        position(position() + length)
+        return StandardCharsets.UTF_8.decode(value).toString()
+    }
+
+    private external fun getPlaybackStatusDirect(buffer: ByteBuffer): Boolean
+    private external fun extractMetadataFdDirect(fd: Int): ByteBuffer?
+    private external fun releaseMetadataBuffer(buffer: ByteBuffer)
 }
