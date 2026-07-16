@@ -119,9 +119,41 @@ impl AudioSource {
         producer: &mut HeapProd<f32>,
         cancel: Arc<AtomicBool>,
     ) -> Result<(), ffmpeg_next::Error> {
+        let push_cancel = cancel.clone();
+        self.decode_interleaved(cancel, |data| {
+            let mut remaining = data;
+            while !remaining.is_empty() {
+                if push_cancel.load(Ordering::Relaxed) {
+                    return false;
+                }
+                let pushed = producer.push_slice(remaining);
+                remaining = &remaining[pushed..];
+                if !remaining.is_empty() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            true
+        })
+    }
+
+    /// Decode the complete source into packed, interleaved f32 chunks.
+    ///
+    /// The callback runs synchronously on the decoder thread and must consume
+    /// the slice before returning. Returning `false` stops decoding cleanly.
+    /// Playback uses this through [decode_and_push], while offline analysis can
+    /// feed the exact same resampled PCM directly into a loudness meter without
+    /// an intermediate ring buffer or copy.
+    pub fn decode_interleaved<F>(
+        &mut self,
+        cancel: Arc<AtomicBool>,
+        mut consume: F,
+    ) -> Result<(), ffmpeg_next::Error>
+    where
+        F: FnMut(&[f32]) -> bool,
+    {
         log_i!(
             TAG,
-            "decode_and_push start: target_sr={}, target_ch={}",
+            "decode_interleaved start: target_sr={}, target_ch={}",
             self.target_sample_rate,
             self.target_channels
         );
@@ -152,14 +184,15 @@ impl AudioSource {
                 if cancel.load(Ordering::Relaxed) {
                     return Ok(());
                 }
-                push_frame(
+                if !consume_frame(
                     &mut self.resampler,
                     self.target_sample_rate,
                     self.target_channels,
                     &decoded,
-                    producer,
-                    &cancel,
-                )?;
+                    &mut consume,
+                )? {
+                    return Ok(());
+                }
             }
         }
 
@@ -167,23 +200,24 @@ impl AudioSource {
             return Ok(());
         }
 
-        log_i!(TAG, "decode_and_push: flushing EOF frames");
+        log_i!(TAG, "decode_interleaved: flushing EOF frames");
         let _ = self.decoder_ctx.send_eof();
         let mut decoded = ffmpeg_next::frame::Audio::empty();
         while self.decoder_ctx.receive_frame(&mut decoded).is_ok() {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(());
             }
-            push_frame(
+            if !consume_frame(
                 &mut self.resampler,
                 self.target_sample_rate,
                 self.target_channels,
                 &decoded,
-                producer,
-                &cancel,
-            )?;
+                &mut consume,
+            )? {
+                return Ok(());
+            }
         }
-        log_i!(TAG, "decode_and_push end");
+        log_i!(TAG, "decode_interleaved end");
         Ok(())
     }
 }
@@ -203,14 +237,16 @@ fn build_decoder_and_meta(
     Ok((decoder_ctx, metadata))
 }
 
-fn push_frame(
+fn consume_frame<F>(
     resampler_slot: &mut Option<ResamplerContext>,
     target_sr: u32,
     target_ch: u16,
     decoded: &ffmpeg_next::frame::Audio,
-    producer: &mut HeapProd<f32>,
-    cancel: &Arc<AtomicBool>,
-) -> Result<(), ffmpeg_next::Error> {
+    consume: &mut F,
+) -> Result<bool, ffmpeg_next::Error>
+where
+    F: FnMut(&[f32]) -> bool,
+{
     if resampler_slot.is_none() {
         let mut layout = decoded.channel_layout();
         let channels = decoded.channels() as i32;
@@ -238,26 +274,26 @@ fn push_frame(
             Ok(r) => *resampler_slot = Some(r),
             Err(e) => {
                 log_e!(TAG, "resampler init failed: {:?}", e);
-                return Ok(());
+                return Ok(true);
             }
         }
     }
 
     let Some(resampler) = resampler_slot.as_mut() else {
-        return Ok(());
+        return Ok(true);
     };
 
     let mut resampled = ffmpeg_next::frame::Audio::empty();
     if resampler.run(decoded, &mut resampled).is_err() {
         log_w!(TAG, "resampler.run failed");
-        return Ok(());
+        return Ok(true);
     }
 
     let nb_samples = resampled.samples();
     let channels = resampled.channels();
     let total = nb_samples * channels as usize;
     if total == 0 {
-        return Ok(());
+        return Ok(true);
     }
 
     if !resampled.is_packed() || resampled.planes() == 0 {
@@ -268,17 +304,5 @@ fn push_frame(
     let data = samples
         .get(..total)
         .ok_or(ffmpeg_next::Error::InvalidData)?;
-
-    let mut remaining = data;
-    while !remaining.is_empty() {
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        let pushed = producer.push_slice(remaining);
-        remaining = &remaining[pushed..];
-        if !remaining.is_empty() {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-    }
-    Ok(())
+    Ok(consume(data))
 }

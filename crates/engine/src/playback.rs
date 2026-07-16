@@ -1,4 +1,5 @@
 use super::{PlaybackEngine, TAG, TrackSession};
+use queue::QueueEntry;
 use renderer::AudioOutput;
 use ringbuf::HeapRb;
 use ringbuf::traits::Split;
@@ -6,7 +7,7 @@ use source::AudioSource;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use types::{PlayerState, QueueItem, TrackMetadata};
+use types::{PlayerState, TrackMetadata};
 use util::fd_io::{close_fd, duplicate_fd};
 use util::log_i;
 
@@ -69,8 +70,8 @@ impl PlaybackEngine {
     /// and rebuilds the decoder thread.
     pub fn seek(&self, position_ms: u64) -> bool {
         let _transition = self.transition.lock().unwrap();
-        let item = match self.queue.lock().unwrap().current() {
-            Some(it) => it.clone(),
+        let item = match self.queue.lock().unwrap().current_entry() {
+            Some(it) => it,
             None => return false,
         };
         let duration_ms = self
@@ -94,7 +95,8 @@ impl PlaybackEngine {
         self.clear_queue_locked();
         self.queue.lock().unwrap().add_path(path.clone());
         self.queue.lock().unwrap().set_current_index(0);
-        self.start_playback_locked(QueueItem::Path(path))
+        let entry = self.queue.lock().unwrap().current_entry().unwrap();
+        self.start_playback_locked(entry)
     }
 
     pub fn play_fd(&self, fd: i32) -> bool {
@@ -109,20 +111,21 @@ impl PlaybackEngine {
             q.add_fd(duped);
             q.set_current_index(0);
         }
-        self.start_playback_locked(QueueItem::Fd(duped))
+        let entry = self.queue.lock().unwrap().current_entry().unwrap();
+        self.start_playback_locked(entry)
     }
 
-    pub(super) fn start_playback_locked(&self, item: QueueItem) -> bool {
+    pub(super) fn start_playback_locked(&self, item: QueueEntry) -> bool {
         self.start_playback_at_locked_with_output(item, 0, false, false, true)
     }
 
-    pub(super) fn start_playback_at_locked(&self, item: QueueItem, seek_ms: u64) -> bool {
+    pub(super) fn start_playback_at_locked(&self, item: QueueEntry, seek_ms: u64) -> bool {
         self.start_playback_at_locked_with_output(item, seek_ms, false, false, false)
     }
 
     pub(super) fn start_playback_at_locked_with_output(
         &self,
-        item: QueueItem,
+        item: QueueEntry,
         seek_ms: u64,
         rebuild_output: bool,
         preserve_paused: bool,
@@ -131,7 +134,7 @@ impl PlaybackEngine {
         log_i!(
             TAG,
             "start_playback_at: item={:?}, seek_ms={}",
-            &item,
+            item.item(),
             seek_ms
         );
 
@@ -275,7 +278,7 @@ impl Drop for PlaybackEngine {
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for item in queue.drain() {
-            if let QueueItem::Fd(fd) = item {
+            if let Some(fd) = item.as_fd() {
                 close_fd(fd);
             }
         }
@@ -283,12 +286,20 @@ impl Drop for PlaybackEngine {
 }
 
 pub(crate) fn open_source_for_item(
-    item: &QueueItem,
+    entry: &QueueEntry,
 ) -> Result<(AudioSource, TrackMetadata), ffmpeg_next::Error> {
-    match item {
-        QueueItem::Path(p) => AudioSource::open_path(p),
-        QueueItem::Fd(fd) => AudioSource::open_fd(*fd),
+    let item = entry.item();
+    let (source, mut metadata) = if let Some(path) = item.as_path() {
+        AudioSource::open_path(path)?
+    } else if let Some(fd) = item.as_fd() {
+        AudioSource::open_fd(fd)?
+    } else {
+        return Err(ffmpeg_next::Error::InvalidData);
+    };
+    if entry.has_replay_gain_override() {
+        metadata.replay_gain_db = entry.replay_gain_db();
     }
+    Ok((source, metadata))
 }
 
 fn playback_buffer_capacity(sample_rate: u32, channels: u16) -> usize {

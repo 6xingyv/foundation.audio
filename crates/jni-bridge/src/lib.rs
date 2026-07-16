@@ -3,6 +3,7 @@
 //! Every Java_… here converts arguments, calls a single engine method,
 //! and returns. No orchestration, no threads, no fd lifetime tricks.
 
+mod analysis;
 mod bindings;
 mod clock;
 mod metadata_bindings;

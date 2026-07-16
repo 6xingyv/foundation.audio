@@ -42,7 +42,7 @@ impl PlaybackEngine {
             return;
         }
 
-        let item = match self.queue.lock().unwrap().current().cloned() {
+        let item = match self.queue.lock().unwrap().current_entry() {
             Some(item) => item,
             None => return,
         };
@@ -174,7 +174,7 @@ impl PlaybackEngine {
         let mode = self.play_mode();
         let (previous, next) = {
             let mut queue = self.queue.lock().unwrap();
-            (queue.current_index(), queue.next(mode))
+            (queue.current_index(), queue.next_entry(mode))
         };
         match next {
             Some(item) => {

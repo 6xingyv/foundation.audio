@@ -13,8 +13,8 @@ use queue::Queue;
 use renderer::AudioOutput;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use types::{
-    MAX_CROSSFADE_DURATION_MS, PlayMode, PlaybackSettings, PlayerState, QueueItem,
-    SharedEngineState, TrackMetadata,
+    MAX_CROSSFADE_DURATION_MS, PlayMode, PlaybackSettings, PlayerState, SharedEngineState,
+    TrackMetadata,
 };
 use util::fd_io::{close_fd, duplicate_fd};
 
@@ -103,6 +103,12 @@ impl PlaybackEngine {
         self.settings.write().unwrap().replay_gain_enabled = enabled;
     }
 
+    /// Set the calculated gain carried by a queued item. The value is consumed
+    /// whenever that item is opened, including automatic advance and crossfade.
+    pub fn set_queue_replay_gain(&self, index: usize, gain_db: Option<f32>) -> bool {
+        self.queue.lock().unwrap().set_replay_gain(index, gain_db)
+    }
+
     pub fn state(&self) -> PlayerState {
         *self.state.read().unwrap()
     }
@@ -134,7 +140,7 @@ impl PlaybackEngine {
     fn clear_queue_locked(&self) {
         let mut q = self.queue.lock().unwrap();
         for item in q.drain() {
-            if let QueueItem::Fd(fd) = item {
+            if let Some(fd) = item.as_fd() {
                 close_fd(fd);
             }
         }
@@ -145,7 +151,7 @@ impl PlaybackEngine {
         let (previous, item) = {
             let mut q = self.queue.lock().unwrap();
             let previous = q.current_index();
-            let Some(item) = q.get(index).cloned() else {
+            let Some(item) = q.get_entry(index) else {
                 return false;
             };
             q.set_current_index(index);
@@ -164,7 +170,7 @@ impl PlaybackEngine {
         let mode = self.play_mode();
         let (previous, item) = {
             let mut queue = self.queue.lock().unwrap();
-            (queue.current_index(), queue.next(mode))
+            (queue.current_index(), queue.next_entry(mode))
         };
         match item {
             Some(item) => {
@@ -184,7 +190,7 @@ impl PlaybackEngine {
         let mode = self.play_mode();
         let (previous, item) = {
             let mut queue = self.queue.lock().unwrap();
-            (queue.current_index(), queue.previous(mode))
+            (queue.current_index(), queue.previous_entry(mode))
         };
         match item {
             Some(item) => {

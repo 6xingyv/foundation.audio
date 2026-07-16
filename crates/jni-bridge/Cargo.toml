@@ -16,3 +16,4 @@ engine = { path = "../engine" }
 source = { path = "../source" }
 types = { path = "../types" }
 util = { path = "../util" }
+ebur128 = "0.1.10"

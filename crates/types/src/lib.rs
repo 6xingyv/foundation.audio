@@ -6,6 +6,38 @@ pub enum QueueItem {
     Fd(i32),
 }
 
+impl QueueItem {
+    pub fn path(path: String) -> Self {
+        Self::Path(path)
+    }
+
+    pub fn fd(fd: i32) -> Self {
+        Self::Fd(fd)
+    }
+
+    pub fn is_path(&self) -> bool {
+        matches!(self, Self::Path(_))
+    }
+
+    pub fn is_fd(&self) -> bool {
+        matches!(self, Self::Fd(_))
+    }
+
+    pub fn as_path(&self) -> Option<&str> {
+        match self {
+            Self::Path(path) => Some(path),
+            Self::Fd(_) => None,
+        }
+    }
+
+    pub fn as_fd(&self) -> Option<i32> {
+        match self {
+            Self::Fd(fd) => Some(*fd),
+            Self::Path(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TrackMetadata {
     pub title: Option<String>,

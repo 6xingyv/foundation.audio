@@ -132,7 +132,9 @@ fn parse_replay_gain_db(value: &str) -> Option<f32> {
 
 fn parse_r128_gain_db(value: &str) -> Option<f32> {
     let gain_q7_8 = value.trim().parse::<i32>().ok()?;
-    Some(gain_q7_8 as f32 / 256.0)
+    // R128_* tags use signed Q7.8 dB relative to -23 LUFS. Playback and the
+    // analyzer use ReplayGain 2.0's -18 LUFS reference.
+    Some((gain_q7_8 as f32 / 256.0 + 5.0).clamp(-60.0, 24.0))
 }
 
 pub fn probe_from_input(format_ctx: &Input) -> Result<TrackMetadata, ffmpeg_next::Error> {
@@ -175,8 +177,8 @@ mod tests {
 
     #[test]
     fn parses_r128_q7_8_values() {
-        assert_eq!(parse_r128_gain_db("-512"), Some(-2.0));
-        assert_eq!(parse_r128_gain_db("256"), Some(1.0));
+        assert_eq!(parse_r128_gain_db("-512"), Some(3.0));
+        assert_eq!(parse_r128_gain_db("256"), Some(6.0));
         assert_eq!(parse_r128_gain_db("invalid"), None);
     }
 }

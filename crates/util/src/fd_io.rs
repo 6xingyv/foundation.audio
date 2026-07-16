@@ -30,6 +30,24 @@ fn errno_or_eio() -> i32 {
     }
 }
 
+#[cfg(not(windows))]
+unsafe fn read_at(fd: i32, buf: *mut std::ffi::c_void, len: usize, offset: i64) -> isize {
+    // SAFETY: callers pass the valid buffer and descriptor received by the
+    // FFmpeg AVIO callback.
+    unsafe { libc::pread64(fd, buf, len, offset) }
+}
+
+#[cfg(windows)]
+unsafe fn read_at(fd: i32, buf: *mut std::ffi::c_void, len: usize, offset: i64) -> isize {
+    // Windows' CRT has no pread equivalent. The fd-backed API is only used by
+    // Android today, but keep the native implementation buildable on Windows
+    // by using the CRT's 64-bit seek/read pair.
+    if unsafe { libc::lseek64(fd, offset, libc::SEEK_SET) } < 0 {
+        return -1;
+    }
+    unsafe { libc::read(fd, buf, len as libc::c_uint) as isize }
+}
+
 /// Duplicates a borrowed POSIX file descriptor.
 pub fn duplicate_fd(fd: i32) -> Result<i32, std::io::Error> {
     let duplicate = unsafe { libc::dup(fd) };
@@ -68,7 +86,7 @@ unsafe extern "C" fn fd_read_packet(
         // decoder move the other's cursor. pread keeps the queue fd immutable;
         // each AVIOContext advances only its own logical position.
         let n = unsafe {
-            libc::pread64(
+            read_at(
                 ctx.fd,
                 buf as *mut libc::c_void,
                 buf_size as usize,

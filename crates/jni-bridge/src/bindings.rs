@@ -1,6 +1,6 @@
 use jni::JNIEnv;
 use jni::objects::{JClass, JObject, JString};
-use jni::sys::{jboolean, jint, jlong};
+use jni::sys::{jboolean, jfloat, jint, jlong};
 use types::PlayMode;
 
 use super::state::{ANDROID_CONTEXT, ENGINE_TAG, engine, jboolean as to_jboolean};
@@ -176,6 +176,17 @@ pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_setRepla
     enabled: jboolean,
 ) {
     engine().set_replay_gain_enabled(enabled != 0);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_setQueueReplayGain(
+    _env: JNIEnv,
+    _class: JClass,
+    index: jint,
+    gain_db: jfloat,
+) -> jboolean {
+    let gain = gain_db.is_finite().then_some(gain_db);
+    to_jboolean(index >= 0 && engine().set_queue_replay_gain(index as usize, gain))
 }
 
 #[unsafe(no_mangle)]

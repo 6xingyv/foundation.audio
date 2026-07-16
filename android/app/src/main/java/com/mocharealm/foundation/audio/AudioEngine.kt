@@ -62,6 +62,12 @@ object AudioEngine {
 
     external fun setReplayGainEnabled(enabled: Boolean)
 
+    /** Set or clear the calculated gain for one queued item. */
+    external fun setQueueReplayGain(index: Int, gainDb: Float): Boolean
+
+    /** Returns Track Gains followed by the jointly-gated Album Gain. */
+    external fun calculateReplayGainAlbum(fds: IntArray): FloatArray?
+
     /** Prefer this typed overload in application code. */
     fun setPlayMode(mode: PlayMode) = setPlayMode(mode.nativeValue)
 

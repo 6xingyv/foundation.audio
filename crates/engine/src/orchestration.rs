@@ -66,7 +66,7 @@ pub(crate) fn trigger_crossfade(
     let mode = engine.play_mode();
     let next_item = {
         let mut q = engine.queue.lock().unwrap();
-        q.peek_next(mode)
+        q.peek_next_entry(mode)
     };
     let Some(next_item) = next_item else {
         log_i!(TAG, "trigger_crossfade: no next, letting track finish");
@@ -116,7 +116,7 @@ pub(crate) fn trigger_crossfade(
     // precomputed index.
     {
         let mut q = engine.queue.lock().unwrap();
-        let _ = q.next(mode);
+        let _ = q.next_entry(mode);
     }
     *engine.current_metadata.write().unwrap() = Some(meta_b.clone());
     engine
