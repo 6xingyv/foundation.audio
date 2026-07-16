@@ -1,8 +1,18 @@
+#[cfg(not(target_os = "android"))]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+#[cfg(not(target_os = "android"))]
 use cpal::{SampleFormat, Stream, StreamConfig};
+#[cfg(target_os = "android")]
+use oboe::{
+    AudioOutputCallback, AudioOutputStreamSafe, AudioStream, AudioStreamAsync, AudioStreamBase,
+    AudioStreamBuilder, ContentType, DataCallbackResult, Error as OboeError, Output,
+    PerformanceMode, SampleRateConversionQuality, SharingMode, Stereo, Usage,
+};
 use ringbuf::HeapCons;
 use ringbuf::traits::{Consumer, Observer};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use types::SharedEngineState;
 
 trait AudioRecipe: Send {
     /// Processes a hardware buffer and returns how many samples the recipe
@@ -278,7 +288,94 @@ pub struct AudioOutput {
     renderer: Arc<Mutex<Renderer>>,
     sample_rate: u32,
     channels: u16,
+    device_signature: String,
+    reconnect_requested: Arc<AtomicBool>,
+    #[cfg(not(target_os = "android"))]
     _stream: Stream,
+    #[cfg(target_os = "android")]
+    _stream: AudioStreamAsync<Output, AndroidOutputCallback>,
+}
+
+#[cfg(target_os = "android")]
+struct AndroidOutputCallback {
+    renderer: Arc<Mutex<Renderer>>,
+    shared_state: Arc<SharedEngineState>,
+    reconnect_requested: Arc<AtomicBool>,
+}
+
+#[cfg(target_os = "android")]
+impl AudioOutputCallback for AndroidOutputCallback {
+    type FrameType = (f32, Stereo);
+
+    fn on_audio_ready(
+        &mut self,
+        stream: &mut dyn AudioOutputStreamSafe,
+        audio_data: &mut [(f32, f32)],
+    ) -> DataCallbackResult {
+        // Oboe supplies stereo PCM as one `(left, right)` value per frame, but
+        // Renderer intentionally consumes the native interleaved sample buffer.
+        // Oboe's callback storage is two adjacent f32 values per stereo frame,
+        // so this view neither allocates nor copies on the real-time thread.
+        let samples = unsafe {
+            std::slice::from_raw_parts_mut(
+                audio_data.as_mut_ptr().cast::<f32>(),
+                audio_data.len() * 2,
+            )
+        };
+        if let Ok(mut renderer) = self.renderer.try_lock() {
+            renderer.process_output(samples);
+        } else {
+            samples.fill(0.0);
+        }
+        publish_rms(
+            &self.shared_state,
+            samples,
+            stream.get_sample_rate().max(1) as u32,
+            2,
+        );
+        DataCallbackResult::Continue
+    }
+
+    fn on_error_after_close(&mut self, _stream: &mut dyn AudioOutputStreamSafe, error: OboeError) {
+        self.reconnect_requested.store(true, Ordering::Release);
+        eprintln!("Oboe output stream disconnected: {error:?}");
+    }
+}
+
+fn normalized_visual_level(rms: f32, peak: f32) -> f32 {
+    fn dbfs(value: f32) -> f32 {
+        20.0 * value.max(1.0e-6).log10()
+    }
+
+    // Raw PCM RMS spends almost all of its useful range below 0.2. Map the
+    // musical range logarithmically and retain some peak energy so percussion
+    // still produces a visible transient instead of disappearing in an RMS-only
+    // average. The exported value is a visual-analysis envelope in 0..1.
+    let rms_level = ((dbfs(rms) + 58.0) / 50.0).clamp(0.0, 1.0);
+    let peak_level = ((dbfs(peak) + 46.0) / 43.0).clamp(0.0, 1.0);
+    (rms_level * 0.78 + peak_level * 0.22)
+        .clamp(0.0, 1.0)
+        .powf(1.15)
+}
+
+fn publish_rms(state: &SharedEngineState, samples: &[f32], sample_rate: u32, channels: u16) {
+    let (rms, peak) = if samples.is_empty() {
+        (0.0, 0.0)
+    } else {
+        let sum = samples.iter().map(|sample| sample * sample).sum::<f32>();
+        let peak = samples
+            .iter()
+            .fold(0.0f32, |value, sample| value.max(sample.abs()));
+        ((sum / samples.len() as f32).sqrt(), peak)
+    };
+    let target = normalized_visual_level(rms, peak);
+    let previous = f32::from_bits(state.rms_level.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+    let frame_count = samples.len() as f32 / channels.max(1) as f32;
+    let dt = frame_count / sample_rate.max(1) as f32;
+    let time_constant = if target > previous { 0.025 } else { 0.24 };
+    let blend = 1.0 - (-dt / time_constant).exp();
+    let envelope = previous + (target - previous) * blend.clamp(0.0, 1.0);
+    state.rms_level.store(envelope.to_bits(), Ordering::Relaxed);
 }
 
 impl AudioOutput {
@@ -294,11 +391,41 @@ impl AudioOutput {
         self.channels
     }
 
-    pub fn new(preferred_sample_rate: Option<u32>) -> Result<Self, anyhow::Error> {
+    pub fn device_signature(&self) -> &str {
+        &self.device_signature
+    }
+
+    pub fn reconnect_requested(&self) -> bool {
+        self.reconnect_requested.load(Ordering::Acquire)
+    }
+
+    /// A best-effort identity for the current system default. Desktop CPAL
+    /// backends expose the endpoint name; including its default format also
+    /// catches in-place sample-rate/channel changes. Android route loss is
+    /// signalled by Oboe's post-close error callback instead.
+    pub fn default_device_signature() -> Option<String> {
+        #[cfg(target_os = "android")]
+        {
+            return Some("android-default-oboe".to_string());
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let host = cpal::default_host();
+            let device = host.default_output_device()?;
+            Some(device_signature(&device))
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub fn new(
+        preferred_sample_rate: Option<u32>,
+        shared_state: Arc<SharedEngineState>,
+    ) -> Result<Self, anyhow::Error> {
         let host = cpal::default_host();
         let device = host
             .default_output_device()
             .ok_or_else(|| anyhow::anyhow!("No output device available"))?;
+        let device_signature = device_signature(&device);
 
         let config = if let Some(pref_rate) = preferred_sample_rate {
             let mut configs: Vec<_> = device
@@ -357,6 +484,8 @@ impl AudioOutput {
 
         let renderer = Arc::new(Mutex::new(Renderer::new(channels)));
         let renderer_clone = renderer.clone();
+        let f32_shared_state = shared_state.clone();
+        let reconnect_requested = Arc::new(AtomicBool::new(false));
 
         let stream_config: StreamConfig = config.clone().into();
 
@@ -369,12 +498,20 @@ impl AudioOutput {
                     } else {
                         data.fill(0.0);
                     }
+                    publish_rms(&f32_shared_state, data, sample_rate, channels);
                 },
-                |err| eprintln!("An error occurred on the audio stream: {}", err),
+                {
+                    let reconnect_requested = reconnect_requested.clone();
+                    move |err| {
+                        reconnect_requested.store(true, Ordering::Release);
+                        eprintln!("An error occurred on the audio stream: {}", err);
+                    }
+                },
                 None,
             )?,
             SampleFormat::I16 => {
                 let mut f32_buf = Vec::new();
+                let shared_state = shared_state.clone();
                 device.build_output_stream(
                     &stream_config,
                     move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
@@ -383,11 +520,18 @@ impl AudioOutput {
                         if let Ok(mut rnd) = renderer_clone.lock() {
                             rnd.process_output(&mut f32_buf);
                         }
+                        publish_rms(&shared_state, &f32_buf, sample_rate, channels);
                         for (i, sample) in f32_buf.iter().enumerate() {
                             data[i] = (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
                         }
                     },
-                    |err| eprintln!("An error occurred on the audio stream: {}", err),
+                    {
+                        let reconnect_requested = reconnect_requested.clone();
+                        move |err| {
+                            reconnect_requested.store(true, Ordering::Release);
+                            eprintln!("An error occurred on the audio stream: {}", err);
+                        }
+                    },
                     None,
                 )?
             }
@@ -400,8 +544,68 @@ impl AudioOutput {
             renderer,
             sample_rate,
             channels,
+            device_signature,
+            reconnect_requested,
             _stream: stream,
         })
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn new(
+        _preferred_sample_rate: Option<u32>,
+        shared_state: Arc<SharedEngineState>,
+    ) -> Result<Self, anyhow::Error> {
+        let channels = 2u16;
+        let renderer = Arc::new(Mutex::new(Renderer::new(channels)));
+        let reconnect_requested = Arc::new(AtomicBool::new(false));
+        let callback = AndroidOutputCallback {
+            renderer: renderer.clone(),
+            shared_state,
+            reconnect_requested: reconnect_requested.clone(),
+        };
+
+        // Leave the sample rate unspecified so Oboe opens the new route at its
+        // native rate. The decoder is retargeted to the actual rate below.
+        let mut stream = AudioStreamBuilder::default()
+            .set_performance_mode(PerformanceMode::LowLatency)
+            .set_sharing_mode(SharingMode::Shared)
+            .set_usage(Usage::Media)
+            .set_content_type(ContentType::Music)
+            .set_sample_rate_conversion_quality(SampleRateConversionQuality::Medium)
+            .set_format_conversion_allowed(true)
+            .set_channel_conversion_allowed(true)
+            .set_format::<f32>()
+            .set_channel_count::<Stereo>()
+            .set_callback(callback)
+            .open_stream()
+            .map_err(|error| anyhow::anyhow!("open Oboe output: {error:?}"))?;
+        let sample_rate = stream.get_sample_rate().max(1) as u32;
+        stream
+            .start()
+            .map_err(|error| anyhow::anyhow!("start Oboe output: {error:?}"))?;
+
+        Ok(Self {
+            renderer,
+            sample_rate,
+            channels,
+            device_signature: "android-default-oboe".to_string(),
+            reconnect_requested,
+            _stream: stream,
+        })
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn device_signature(device: &cpal::Device) -> String {
+    let name = device.name().unwrap_or_else(|_| "<unnamed>".to_string());
+    match device.default_output_config() {
+        Ok(config) => format!(
+            "{name}|{}|{}|{:?}",
+            config.sample_rate(),
+            config.channels(),
+            config.sample_format(),
+        ),
+        Err(_) => name,
     }
 }
 
@@ -410,6 +614,19 @@ mod tests {
     use super::*;
     use ringbuf::HeapRb;
     use ringbuf::traits::{Producer, Split};
+
+    #[test]
+    fn visual_level_uses_the_musical_db_range() {
+        let silence = normalized_visual_level(0.0, 0.0);
+        let quiet = normalized_visual_level(0.01, 0.02);
+        let normal = normalized_visual_level(0.10, 0.35);
+        let loud = normalized_visual_level(0.30, 0.90);
+        assert_eq!(silence, 0.0);
+        assert!(quiet > 0.0);
+        assert!(normal > quiet);
+        assert!(loud > normal);
+        assert!(loud <= 1.0);
+    }
 
     #[test]
     fn underrun_does_not_advance_timeline() {

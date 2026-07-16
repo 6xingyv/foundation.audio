@@ -88,6 +88,11 @@ pub struct SharedEngineState {
     pub sample_rate: AtomicU32,
     pub is_paused: AtomicU32,
     pub duration_ms: AtomicU64,
+    /// Increments whenever a new logical track play starts. Seeking and output
+    /// device reconstruction deliberately retain the current generation.
+    pub playback_generation: AtomicU64,
+    /// RMS of the PCM handed to the output device, encoded as f32 bits.
+    pub rms_level: AtomicU32,
 }
 
 impl SharedEngineState {
@@ -97,6 +102,8 @@ impl SharedEngineState {
             sample_rate: AtomicU32::new(44100),
             is_paused: AtomicU32::new(1),
             duration_ms: AtomicU64::new(0),
+            playback_generation: AtomicU64::new(0),
+            rms_level: AtomicU32::new(0.0f32.to_bits()),
         }
     }
 }

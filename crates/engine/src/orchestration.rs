@@ -127,6 +127,10 @@ pub(crate) fn trigger_crossfade(
         .shared_state
         .current_frame
         .store(0, Ordering::Relaxed);
+    engine
+        .shared_state
+        .playback_generation
+        .fetch_add(1, Ordering::Release);
 
     *engine.current_session.lock().unwrap() = Some(new_session.clone());
 

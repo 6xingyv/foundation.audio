@@ -9,5 +9,11 @@ crate-type = ["rlib"]
 
 [dependencies]
 anyhow = "1.0.102"
-cpal = "0.17.3"
 ringbuf = "0.4.8"
+types = { path = "../types" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+oboe = "0.6.1"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+cpal = "0.17.3"

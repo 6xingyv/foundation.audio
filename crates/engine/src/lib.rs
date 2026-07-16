@@ -41,7 +41,7 @@ pub struct PlaybackEngine {
 
 impl PlaybackEngine {
     pub fn new() -> Arc<Self> {
-        Arc::new_cyclic(|self_weak| Self {
+        let engine = Arc::new_cyclic(|self_weak| Self {
             output: Mutex::new(None),
             transition: Mutex::new(()),
             queue: Mutex::new(Queue::new()),
@@ -51,7 +51,9 @@ impl PlaybackEngine {
             shared_state: Arc::new(SharedEngineState::new()),
             state: RwLock::new(PlayerState::Stopped),
             self_weak: self_weak.clone(),
-        })
+        });
+        Self::spawn_output_device_monitor(&engine);
+        engine
     }
 
     fn arc_self(&self) -> Arc<PlaybackEngine> {
@@ -302,10 +304,21 @@ impl PlaybackEngine {
     }
 
     fn start_playback_locked(&self, item: QueueItem) -> bool {
-        self.start_playback_at_locked(item, 0)
+        self.start_playback_at_locked_with_output(item, 0, false, false, true)
     }
 
     fn start_playback_at_locked(&self, item: QueueItem, seek_ms: u64) -> bool {
+        self.start_playback_at_locked_with_output(item, seek_ms, false, false, false)
+    }
+
+    fn start_playback_at_locked_with_output(
+        &self,
+        item: QueueItem,
+        seek_ms: u64,
+        rebuild_output: bool,
+        preserve_paused: bool,
+        new_logical_play: bool,
+    ) -> bool {
         log_i!(
             TAG,
             "start_playback_at: item={:?}, seek_ms={}",
@@ -321,18 +334,37 @@ impl PlaybackEngine {
             }
         };
 
+        let preferred_rate = (metadata.sample_rate > 0).then_some(metadata.sample_rate);
+        // Open a replacement before disturbing the active stream. If opening
+        // the new default route fails, the current playback remains intact and
+        // the monitor retries on its next pass.
+        let mut replacement = if rebuild_output {
+            match AudioOutput::new(preferred_rate, self.shared_state.clone()) {
+                Ok(output) => Some(output),
+                Err(error) => {
+                    log_i!(TAG, "replacement AudioOutput::new failed: {:?}", error);
+                    return false;
+                }
+            }
+        } else {
+            None
+        };
+
         let mut out_guard = self.output.lock().unwrap();
-        if out_guard.is_none() {
-            let preferred_rate = (metadata.sample_rate > 0).then_some(metadata.sample_rate);
-            match AudioOutput::new(preferred_rate) {
-                Ok(o) => *out_guard = Some(o),
-                Err(e) => {
-                    log_i!(TAG, "AudioOutput::new failed: {:?}", e);
+        if out_guard.is_none() && replacement.is_none() {
+            match AudioOutput::new(preferred_rate, self.shared_state.clone()) {
+                Ok(output) => replacement = Some(output),
+                Err(error) => {
+                    log_i!(TAG, "AudioOutput::new failed: {:?}", error);
                     return false;
                 }
             }
         }
-        let out = out_guard.as_mut().unwrap();
+        let replacing_output = replacement.is_some();
+        let out = replacement
+            .as_mut()
+            .or_else(|| out_guard.as_mut())
+            .expect("audio output must be available");
         let sample_rate = out.sample_rate();
         let channels = out.channels();
         metadata.sample_rate = sample_rate;
@@ -350,10 +382,6 @@ impl PlaybackEngine {
         let cancel = Arc::new(AtomicBool::new(false));
         let session = Arc::new(TrackSession::new(cancel, metadata.duration_ms));
 
-        // Keep the old track alive until the replacement has opened and the
-        // output path is ready. Failed switches therefore leave playback intact.
-        self.cancel_current_session();
-
         let replay_gain = if self.settings.read().unwrap().replay_gain_enabled {
             metadata.replay_gain_db
         } else {
@@ -365,6 +393,11 @@ impl PlaybackEngine {
             (seek_ms * sample_rate as u64) / 1000,
             replay_gain,
         );
+        if replacing_output || preserve_paused {
+            // A newly opened stream starts immediately. Hold it silent until
+            // the old stream has been cancelled and dropped.
+            renderer.lock().unwrap().set_paused(true);
+        }
 
         let cancel_dec = session.cancel_handle();
         let decode_session = session.clone();
@@ -373,8 +406,23 @@ impl PlaybackEngine {
             decode_session.mark_decoder_done();
         });
 
+        // Keep the old track and output alive until their replacements have
+        // opened successfully. Failed route switches therefore do not stop
+        // playback.
+        self.cancel_current_session();
+        if let Some(output) = replacement.take() {
+            *out_guard = Some(output);
+        }
+        if !preserve_paused {
+            renderer.lock().unwrap().set_paused(false);
+        }
+
         *self.current_metadata.write().unwrap() = Some(metadata.clone());
-        *self.state.write().unwrap() = PlayerState::Playing;
+        *self.state.write().unwrap() = if preserve_paused {
+            PlayerState::Paused
+        } else {
+            PlayerState::Playing
+        };
 
         self.shared_state
             .sample_rate
@@ -382,10 +430,17 @@ impl PlaybackEngine {
         self.shared_state
             .duration_ms
             .store(metadata.duration_ms, Ordering::Relaxed);
-        self.shared_state.is_paused.store(0, Ordering::Relaxed);
+        self.shared_state
+            .is_paused
+            .store(preserve_paused as u32, Ordering::Relaxed);
         self.shared_state
             .current_frame
             .store((seek_ms * sample_rate as u64) / 1000, Ordering::Relaxed);
+        if new_logical_play {
+            self.shared_state
+                .playback_generation
+                .fetch_add(1, Ordering::Release);
+        }
 
         *self.current_session.lock().unwrap() = Some(session.clone());
 
@@ -393,6 +448,63 @@ impl PlaybackEngine {
 
         self.spawn_watcher(session, renderer, sample_rate, channels);
         true
+    }
+
+    fn spawn_output_device_monitor(engine: &Arc<Self>) {
+        let weak = Arc::downgrade(engine);
+        thread::spawn(move || {
+            loop {
+                thread::sleep(Duration::from_millis(500));
+                let Some(engine) = weak.upgrade() else {
+                    break;
+                };
+
+                let should_rebuild = {
+                    let output = engine.output.lock().unwrap();
+                    output.as_ref().is_some_and(|output| {
+                        output.reconnect_requested()
+                            || AudioOutput::default_device_signature()
+                                .is_some_and(|current| current != output.device_signature())
+                    })
+                };
+                if should_rebuild {
+                    engine.rebuild_output_device();
+                }
+            }
+        });
+    }
+
+    fn rebuild_output_device(&self) {
+        let _transition = self.transition.lock().unwrap();
+        let state = self.state();
+        if state == PlayerState::Stopped {
+            // There is no decoder timeline to preserve. The next playback will
+            // lazily open the then-current default device.
+            self.output.lock().unwrap().take();
+            return;
+        }
+
+        let item = match self.queue.lock().unwrap().current().cloned() {
+            Some(item) => item,
+            None => return,
+        };
+        let sample_rate = self.shared_state.sample_rate.load(Ordering::Relaxed);
+        let current_frame = self.shared_state.current_frame.load(Ordering::Relaxed);
+        let position_ms = if sample_rate == 0 {
+            0
+        } else {
+            current_frame.saturating_mul(1000) / u64::from(sample_rate)
+        };
+        let paused = state == PlayerState::Paused;
+
+        if self.start_playback_at_locked_with_output(item, position_ms, true, paused, false) {
+            log_i!(
+                TAG,
+                "reopened default output at {} ms (paused={})",
+                position_ms,
+                paused
+            );
+        }
     }
 
     fn cancel_current_session(&self) {
