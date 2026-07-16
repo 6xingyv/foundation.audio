@@ -17,11 +17,54 @@ case "$(uname -s)" in
     *)          echo "Unknown host"; exit 1;;
 esac
 
+if [[ "$HOST_PLATFORM" == "windows-x86_64" ]]; then
+    NDK_PATH="$(cygpath -u "$NDK_PATH")"
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FFMPEG_SOURCE_DIR="$SCRIPT_DIR/ffmpeg-src"
 FFMPEG_INSTALL_DIR="$SCRIPT_DIR/ffmpeg-android-build"
 API_LEVEL=26
-DECODERS=("flac" "mp3" "aac" "m4a" "pcm_f32le")
+DECODERS=(
+    "aac" "aac_fixed" "ac3" "eac3" "alac" "flac" "mp3" "mp3float"
+    "vorbis" "opus"
+    "wmav1" "wmav2" "wmapro" "wmalossless"
+    "ape" "wavpack" "tta" "tak"
+    "dsd_lsbf" "dsd_lsbf_planar" "dsd_msbf" "dsd_msbf_planar"
+    "adpcm_ima_wav" "adpcm_ima_qt" "adpcm_ms"
+    "pcm_alaw" "pcm_mulaw"
+    "pcm_f16le" "pcm_f24le" "pcm_f32be" "pcm_f32le" "pcm_f64be" "pcm_f64le"
+    "pcm_s8" "pcm_s16be" "pcm_s16le" "pcm_s24be" "pcm_s24le"
+    "pcm_s32be" "pcm_s32le" "pcm_s64be" "pcm_s64le"
+    "pcm_u8" "pcm_u16be" "pcm_u16le" "pcm_u24be" "pcm_u24le"
+    "pcm_u32be" "pcm_u32le"
+    "qdm2" "qdmc" "mace3" "mace6"
+)
+
+# Git for Windows may check shell scripts out as CRLF even though FFmpeg's
+# configure scripts require LF. Normalize only for the duration of this build
+# and restore the checkout afterwards so the submodule is not left dirty.
+CRLF_SHELL_FILES=()
+if [[ "$HOST_PLATFORM" == "windows-x86_64" ]]; then
+    for relative_path in \
+        configure \
+        ffbuild/libversion.sh \
+        ffbuild/pkgconfig_generate.sh \
+        ffbuild/version.sh; do
+        shell_file="$FFMPEG_SOURCE_DIR/$relative_path"
+        if grep -q $'\r$' "$shell_file"; then
+            sed -i 's/\r$//' "$shell_file"
+            CRLF_SHELL_FILES+=("$shell_file")
+        fi
+    done
+fi
+
+restore_ffmpeg_line_endings() {
+    for shell_file in "${CRLF_SHELL_FILES[@]}"; do
+        unix2dos -q "$shell_file"
+    done
+}
+trap restore_ffmpeg_line_endings EXIT
 
 # --- 1. Init FFmpeg submodule if needed ---
 if [ ! -f "$FFMPEG_SOURCE_DIR/configure" ]; then
@@ -63,11 +106,36 @@ COMMON_OPTIONS="
     --extra-ldexeflags=-pie
     --disable-v4l2-m2m
     --disable-vulkan
+    --disable-x86asm
+    --enable-demuxer=flac
+    --enable-demuxer=mp3
+    --enable-demuxer=mov
+    --enable-demuxer=aac
+    --enable-demuxer=ogg
+    --enable-demuxer=wav
+    --enable-demuxer=aiff
+    --enable-demuxer=asf
+    --enable-demuxer=ape
+    --enable-demuxer=caf
+    --enable-demuxer=dsf
+    --enable-demuxer=iff
+    --enable-demuxer=tak
+    --enable-demuxer=tta
+    --enable-demuxer=wv
+    --enable-parser=aac
+    --enable-parser=aac_latm
+    --enable-parser=ac3
+    --enable-parser=flac
+    --enable-parser=mpegaudio
+    --enable-parser=opus
+    --enable-parser=tak
+    --enable-parser=vorbis
     "
 TOOLCHAIN_PREFIX="${NDK_PATH}/toolchains/llvm/prebuilt/${HOST_PLATFORM}/bin"
+export PATH="${NDK_PATH}/prebuilt/${HOST_PLATFORM}/bin:${PATH}"
 
 for decoder in "${ENABLED_DECODERS[@]}"; do
-    COMMON_OPTIONS="${COMMON_OPTIONS} --enable-decoder=${decoder} --enable-parser=${decoder}"
+    COMMON_OPTIONS="${COMMON_OPTIONS} --enable-decoder=${decoder}"
 done
 
 cd "$FFMPEG_MODULE_PATH"
@@ -96,6 +164,7 @@ build_abi() {
         --strip="${TOOLCHAIN_PREFIX}/llvm-strip"
         --cc="${TOOLCHAIN_PREFIX}/${CROSS}clang"
         --cxx="${TOOLCHAIN_PREFIX}/${CROSS}clang++"
+        --host-cc=clang
         --enable-cross-compile
         --sysroot="${NDK_PATH}/toolchains/llvm/prebuilt/${HOST_PLATFORM}/sysroot"
     )
@@ -124,7 +193,15 @@ rm "$BUILD_SCRIPT"
 # --- 3. Build Rust JNI Bridge ---
 echo "--- Building Rust JNI Bridge ---"
 
-export LIBCLANG_PATH="$(find "${NDK_PATH}/toolchains/llvm/prebuilt/${HOST_PLATFORM}" -name "libclang.so*" -printf "%h\n" | head -n 1)"
+# ffmpeg-sys-next does not track changes under FFMPEG_DIR. Regenerate bindings
+# after rebuilding FFmpeg so Cargo cannot reuse bindings from another FFmpeg
+# revision with the same install path.
+cargo clean -p ffmpeg-sys-next
+cargo clean -p ffmpeg-next
+
+export LIBCLANG_PATH="$(find "${NDK_PATH}/toolchains/llvm/prebuilt/${HOST_PLATFORM}" \
+    \( -name "libclang.so*" -o -name "libclang.dylib" -o -name "libclang.dll" \) \
+    -printf "%h\n" | head -n 1)"
 if [ -z "$LIBCLANG_PATH" ]; then
     echo "Warning: libclang.so not found in NDK. It may fail if libclang-dev is not installed on host machine."
 else
