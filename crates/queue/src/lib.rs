@@ -81,6 +81,34 @@ impl Queue {
         true
     }
 
+    /// Move one item while preserving the identity of the currently playing
+    /// entry and its ReplayGain override.
+    pub fn move_item(&mut self, from: usize, to: usize) -> bool {
+        if from >= self.items.len() || to >= self.items.len() {
+            return false;
+        }
+        if from == to {
+            return true;
+        }
+        let item = self.items.remove(from);
+        let replay_gain = self.replay_gains.remove(from);
+        self.items.insert(to, item);
+        self.replay_gains.insert(to, replay_gain);
+        self.current_index = self.current_index.map(|current| {
+            if current == from {
+                to
+            } else if from < current && current <= to {
+                current - 1
+            } else if to <= current && current < from {
+                current + 1
+            } else {
+                current
+            }
+        });
+        self.invalidate_shuffle();
+        true
+    }
+
     /// Removes every item and returns them so resource-owning callers can
     /// release raw descriptors at their API boundary.
     pub fn drain(&mut self) -> Vec<QueueItem> {
@@ -384,5 +412,19 @@ mod tests {
         assert!(queue.set_replay_gain(0, None));
         assert!(queue.current_entry().unwrap().has_replay_gain_override());
         assert_eq!(queue.current_entry().unwrap().replay_gain_db(), None);
+    }
+
+    #[test]
+    fn moving_items_preserves_current_identity_and_gain() {
+        let mut queue = queue(4);
+        queue.set_current_index(1);
+        queue.set_replay_gain(1, Some(-5.0));
+        assert!(queue.move_item(1, 3));
+        assert_eq!(queue.current_index(), Some(3));
+        assert_eq!(path(queue.current().unwrap().clone()), "1");
+        assert_eq!(queue.current_entry().unwrap().replay_gain_db(), Some(-5.0));
+        assert!(queue.move_item(0, 2));
+        assert_eq!(queue.current_index(), Some(3));
+        assert!(!queue.move_item(9, 0));
     }
 }

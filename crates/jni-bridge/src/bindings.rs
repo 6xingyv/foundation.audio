@@ -126,6 +126,16 @@ pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_getQueue
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_moveQueueItem(
+    _env: JNIEnv,
+    _class: JClass,
+    from: jint,
+    to: jint,
+) -> jboolean {
+    to_jboolean(from >= 0 && to >= 0 && engine().move_queue_item(from as usize, to as usize))
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_seekTo(
     _env: JNIEnv,
     _class: JClass,

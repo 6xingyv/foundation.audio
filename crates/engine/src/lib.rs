@@ -109,6 +109,10 @@ impl PlaybackEngine {
         self.queue.lock().unwrap().set_replay_gain(index, gain_db)
     }
 
+    pub fn move_queue_item(&self, from: usize, to: usize) -> bool {
+        self.queue.lock().unwrap().move_item(from, to)
+    }
+
     pub fn state(&self) -> PlayerState {
         *self.state.read().unwrap()
     }

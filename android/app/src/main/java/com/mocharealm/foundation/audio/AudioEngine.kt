@@ -51,6 +51,9 @@ object AudioEngine {
     /** Current zero-based queue item, or `-1` when no item is selected. */
     external fun getQueueIndex(): Int
 
+    /** Move a queued item without interrupting the current stream. */
+    external fun moveQueueItem(fromIndex: Int, toIndex: Int): Boolean
+
     /** Seek to an absolute position. Positions beyond the duration are clamped. */
     external fun seekTo(positionMs: Long): Boolean
 
