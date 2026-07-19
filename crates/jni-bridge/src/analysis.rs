@@ -8,21 +8,35 @@ use std::sync::atomic::AtomicBool;
 
 const ANALYSIS_SAMPLE_RATE: u32 = 48_000;
 const ANALYSIS_CHANNELS: u16 = 2;
-/// ReplayGain 2.0 / modern player reference loudness.
-const REPLAY_GAIN_TARGET_LUFS: f64 = -18.0;
+/// EBU R128 programme loudness target.
+const EBU_R128_TARGET_LUFS: f64 = -23.0;
 
 /// Analyze one album in a single JNI call.
 ///
-/// The returned array contains one Track Gain per input fd, followed by the
+/// The returned array contains one EBU R128 gain per input fd, followed by the
 /// Album Gain calculated from all successfully decoded tracks using the joint
 /// EBU R128 gate. Failed/silent tracks are represented by NaN and are excluded
-/// from the album measurement.
+/// from the album measurement. The JNI name is retained for source and binary
+/// compatibility with the previous ReplayGain API.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_calculateReplayGainAlbum(
     env: JNIEnv,
     _class: JClass,
     fds: JIntArray,
 ) -> jfloatArray {
+    calculate_ebu_r128_album(env, fds)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_calculateEbuR128Album(
+    env: JNIEnv,
+    _class: JClass,
+    fds: JIntArray,
+) -> jfloatArray {
+    calculate_ebu_r128_album(env, fds)
+}
+
+fn calculate_ebu_r128_album(env: JNIEnv, fds: JIntArray) -> jfloatArray {
     let Ok(length) = env.get_array_length(&fds) else {
         return std::ptr::null_mut();
     };
@@ -86,7 +100,7 @@ fn analyze_fd(fd: i32) -> Option<EbuR128> {
 fn gain_from_loudness(loudness_lufs: f64) -> Option<f32> {
     loudness_lufs
         .is_finite()
-        .then(|| (REPLAY_GAIN_TARGET_LUFS - loudness_lufs).clamp(-60.0, 24.0) as f32)
+        .then(|| (EBU_R128_TARGET_LUFS - loudness_lufs).clamp(-60.0, 24.0) as f32)
 }
 
 #[cfg(test)]
@@ -94,10 +108,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gain_targets_minus_eighteen_lufs() {
-        assert_eq!(gain_from_loudness(-18.0), Some(0.0));
-        assert_eq!(gain_from_loudness(-23.0), Some(5.0));
-        assert_eq!(gain_from_loudness(-8.0), Some(-10.0));
+    fn gain_targets_minus_twenty_three_lufs() {
+        assert_eq!(gain_from_loudness(-23.0), Some(0.0));
+        assert_eq!(gain_from_loudness(-18.0), Some(-5.0));
+        assert_eq!(gain_from_loudness(-28.0), Some(5.0));
         assert_eq!(gain_from_loudness(f64::NEG_INFINITY), None);
     }
 }

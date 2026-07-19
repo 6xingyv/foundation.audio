@@ -75,24 +75,27 @@ fn build_container_metadata(format_ctx: &Input, include_cover: bool) -> TrackMet
         .or_else(|| dict.get("lyrics"))
         .or_else(|| dict.get("lyrics-eng"))
         .map(|v| v.to_string());
+    // Prefer native EBU R128 tags. Their Q7.8 value is already expressed
+    // relative to the EBU R128 -23 LUFS target. Legacy ReplayGain tags use a
+    // -18 LUFS reference, so convert them by subtracting 5 dB.
     metadata.replay_gain_db = dict
-        .get("REPLAYGAIN_TRACK_GAIN")
-        .or_else(|| dict.get("replaygain_track_gain"))
-        .and_then(parse_replay_gain_db)
+        .get("R128_TRACK_GAIN")
+        .or_else(|| dict.get("r128_track_gain"))
+        .and_then(parse_r128_gain_db)
         .or_else(|| {
-            dict.get("R128_TRACK_GAIN")
-                .or_else(|| dict.get("r128_track_gain"))
+            dict.get("R128_ALBUM_GAIN")
+                .or_else(|| dict.get("r128_album_gain"))
                 .and_then(parse_r128_gain_db)
+        })
+        .or_else(|| {
+            dict.get("REPLAYGAIN_TRACK_GAIN")
+                .or_else(|| dict.get("replaygain_track_gain"))
+                .and_then(parse_replay_gain_db)
         })
         .or_else(|| {
             dict.get("REPLAYGAIN_ALBUM_GAIN")
                 .or_else(|| dict.get("replaygain_album_gain"))
                 .and_then(parse_replay_gain_db)
-        })
-        .or_else(|| {
-            dict.get("R128_ALBUM_GAIN")
-                .or_else(|| dict.get("r128_album_gain"))
-                .and_then(parse_r128_gain_db)
         });
 
     if include_cover {
@@ -127,14 +130,14 @@ fn parse_replay_gain_db(value: &str) -> Option<f32> {
         .next()?
         .parse::<f32>()
         .ok()?;
-    gain.is_finite().then_some(gain)
+    gain.is_finite().then_some(gain - 5.0)
 }
 
 fn parse_r128_gain_db(value: &str) -> Option<f32> {
     let gain_q7_8 = value.trim().parse::<i32>().ok()?;
-    // R128_* tags use signed Q7.8 dB relative to -23 LUFS. Playback and the
-    // analyzer use ReplayGain 2.0's -18 LUFS reference.
-    Some((gain_q7_8 as f32 / 256.0 + 5.0).clamp(-60.0, 24.0))
+    // R128_* tags use signed Q7.8 dB relative to the EBU R128 -23 LUFS
+    // reference, which is also the target used by the analyzer.
+    Some((gain_q7_8 as f32 / 256.0).clamp(-60.0, 24.0))
 }
 
 pub fn probe_from_input(format_ctx: &Input) -> Result<TrackMetadata, ffmpeg_next::Error> {
@@ -169,16 +172,16 @@ mod tests {
 
     #[test]
     fn parses_replay_gain_values() {
-        assert_eq!(parse_replay_gain_db("-7.25 dB"), Some(-7.25));
-        assert_eq!(parse_replay_gain_db("3"), Some(3.0));
+        assert_eq!(parse_replay_gain_db("-7.25 dB"), Some(-12.25));
+        assert_eq!(parse_replay_gain_db("3"), Some(-2.0));
         assert_eq!(parse_replay_gain_db("NaN dB"), None);
         assert_eq!(parse_replay_gain_db(""), None);
     }
 
     #[test]
     fn parses_r128_q7_8_values() {
-        assert_eq!(parse_r128_gain_db("-512"), Some(3.0));
-        assert_eq!(parse_r128_gain_db("256"), Some(6.0));
+        assert_eq!(parse_r128_gain_db("-512"), Some(-2.0));
+        assert_eq!(parse_r128_gain_db("256"), Some(1.0));
         assert_eq!(parse_r128_gain_db("invalid"), None);
     }
 }

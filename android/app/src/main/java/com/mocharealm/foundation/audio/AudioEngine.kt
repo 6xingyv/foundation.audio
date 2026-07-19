@@ -63,13 +63,27 @@ object AudioEngine {
     /** Configure crossfade duration; valid values are 0..60,000 ms. */
     external fun setCrossfadeDuration(durationMs: Int): Boolean
 
-    external fun setReplayGainEnabled(enabled: Boolean)
+    /** Enable or disable EBU R128 gain normalization. */
+    external fun setEbuR128Enabled(enabled: Boolean)
 
-    /** Set or clear the calculated gain for one queued item. */
-    external fun setQueueReplayGain(index: Int, gainDb: Float): Boolean
+    /** Backward-compatible alias for older callers. */
+    @Deprecated("Use setEbuR128Enabled")
+    fun setReplayGainEnabled(enabled: Boolean) = setEbuR128Enabled(enabled)
 
-    /** Returns Track Gains followed by the jointly-gated Album Gain. */
-    external fun calculateReplayGainAlbum(fds: IntArray): FloatArray?
+    /** Set or clear the calculated EBU R128 gain for one queued item. */
+    external fun setQueueEbuR128Gain(index: Int, gainDb: Float): Boolean
+
+    /** Backward-compatible alias for older callers. */
+    @Deprecated("Use setQueueEbuR128Gain")
+    fun setQueueReplayGain(index: Int, gainDb: Float) =
+        setQueueEbuR128Gain(index, gainDb)
+
+    /** Returns track gains followed by the jointly-gated EBU R128 album gain. */
+    external fun calculateEbuR128Album(fds: IntArray): FloatArray?
+
+    /** Backward-compatible alias for older callers. */
+    @Deprecated("Use calculateEbuR128Album")
+    fun calculateReplayGainAlbum(fds: IntArray) = calculateEbuR128Album(fds)
 
     /** Prefer this typed overload in application code. */
     fun setPlayMode(mode: PlayMode) = setPlayMode(mode.nativeValue)

@@ -89,7 +89,6 @@ impl PlaybackEngine {
         let engine = self.arc_self();
         thread::spawn(move || {
             let duration_ms = session.duration_ms;
-            let duration_frames = (duration_ms * sample_rate as u64) / 1000;
             let mut triggered_crossfade = false;
 
             loop {
@@ -134,9 +133,18 @@ impl PlaybackEngine {
                     }
                 }
 
-                let reached_declared_end = duration_ms > 0 && current_f >= duration_frames;
+                // The container duration is only a hint. It is commonly rounded
+                // down and can differ from the number of decoded PCM frames due
+                // to codec delay/padding. Advancing as soon as the rendered
+                // timeline reaches that value can discard still-buffered tail
+                // samples (especially when Android's callback cadence makes the
+                // watcher observe the boundary between callbacks).
+                //
+                // EOF is determined by the decoder and the output queue instead:
+                // once decoding has finished and the lead queue is empty, every
+                // decoded sample has been handed to the audio callback.
                 let drained_after_decode = session.is_decoder_done() && lead_is_empty;
-                if reached_declared_end || drained_after_decode {
+                if drained_after_decode {
                     engine.advance_at_end(&session);
                     break;
                 }
