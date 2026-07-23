@@ -6,6 +6,7 @@ members = [
     "crates/source",
     "crates/renderer",
     "crates/engine",
+    "crates/fabric-adapter",
     "crates/jni-bridge",
     "crates/cli-player",
 ]

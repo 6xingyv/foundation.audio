@@ -22,3 +22,4 @@ Thumbs.db
 *.dll
 *.dylib
 *.exe
+android/app/src/main/assets/yamnet.tflite

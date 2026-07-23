@@ -1,7 +1,7 @@
 use ebur128::{EbuR128, Mode};
 use jni::JNIEnv;
-use jni::objects::{JClass, JIntArray};
-use jni::sys::jfloatArray;
+use jni::objects::{JByteBuffer, JClass, JIntArray};
+use jni::sys::{jfloatArray, jint, jobject};
 use source::AudioSource;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -10,6 +10,14 @@ const ANALYSIS_SAMPLE_RATE: u32 = 48_000;
 const ANALYSIS_CHANNELS: u16 = 2;
 /// EBU R128 programme loudness target.
 const EBU_R128_TARGET_LUFS: f64 = -23.0;
+const MUSIC_ANALYSIS_SAMPLE_RATE: u32 = 16_000;
+const MUSIC_ANALYSIS_CHANNELS: u16 = 1;
+const MUSIC_ANALYSIS_WINDOW_SAMPLES: usize = 15_600;
+const MUSIC_ANALYSIS_WINDOW_MS: u64 = 975;
+const MUSIC_ANALYSIS_SEGMENT_COUNT: usize = 6;
+const MUSIC_ANALYSIS_WINDOWS_PER_SEGMENT: usize = 3;
+const MUSIC_ANALYSIS_WINDOW_COUNT: usize =
+    MUSIC_ANALYSIS_SEGMENT_COUNT * MUSIC_ANALYSIS_WINDOWS_PER_SEGMENT;
 
 /// Analyze one album in a single JNI call.
 ///
@@ -103,6 +111,92 @@ fn gain_from_loudness(loudness_lufs: f64) -> Option<f32> {
         .then(|| (EBU_R128_TARGET_LUFS - loudness_lufs).clamp(-60.0, 24.0) as f32)
 }
 
+/// Decode eighteen YAMNet windows from six evenly distributed segments.
+///
+/// The returned direct buffer is native-endian packed f32 PCM at 16 kHz mono.
+/// Kotlin passes each window straight to LiteRT without another PCM copy and
+/// releases the native allocation in a `finally` block.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_decodeMusicAnalysisPcm(
+    mut env: JNIEnv,
+    _class: JClass,
+    fd: jint,
+) -> jobject {
+    let Some(samples) = decode_music_analysis_windows(fd as i32) else {
+        return std::ptr::null_mut();
+    };
+    let boxed = samples.into_boxed_slice();
+    let byte_length = boxed.len() * size_of::<f32>();
+    let address = Box::into_raw(boxed) as *mut f32;
+    match unsafe { env.new_direct_byte_buffer(address.cast::<u8>(), byte_length) } {
+        Ok(buffer) => buffer.into_raw(),
+        Err(_) => {
+            unsafe {
+                let slice =
+                    std::ptr::slice_from_raw_parts_mut(address, byte_length / size_of::<f32>());
+                drop(Box::from_raw(slice));
+            }
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_releaseMusicAnalysisPcm(
+    env: JNIEnv,
+    _class: JClass,
+    buffer: JByteBuffer,
+) {
+    let Ok(address) = env.get_direct_buffer_address(&buffer) else {
+        return;
+    };
+    let Ok(byte_length) = env.get_direct_buffer_capacity(&buffer) else {
+        return;
+    };
+    if address.is_null() || byte_length == 0 || byte_length % size_of::<f32>() != 0 {
+        return;
+    }
+    unsafe {
+        let slice = std::ptr::slice_from_raw_parts_mut(
+            address.cast::<f32>(),
+            byte_length / size_of::<f32>(),
+        );
+        drop(Box::from_raw(slice));
+    }
+}
+
+fn decode_music_analysis_windows(fd: i32) -> Option<Vec<f32>> {
+    let (mut source, metadata) = AudioSource::open_fd(fd).ok()?;
+    source.set_targets(MUSIC_ANALYSIS_SAMPLE_RATE, MUSIC_ANALYSIS_CHANNELS);
+    let starts = music_analysis_segment_starts(metadata.duration_ms);
+    let mut output =
+        Vec::with_capacity(MUSIC_ANALYSIS_WINDOW_COUNT * MUSIC_ANALYSIS_WINDOW_SAMPLES);
+
+    for start_ms in starts {
+        source.seek_to_ms(start_ms).ok()?;
+        let segment_start = output.len();
+        let segment_samples = MUSIC_ANALYSIS_WINDOW_SAMPLES * MUSIC_ANALYSIS_WINDOWS_PER_SEGMENT;
+        source
+            .decode_interleaved(Arc::new(AtomicBool::new(false)), |samples| {
+                let written = output.len() - segment_start;
+                let remaining = segment_samples.saturating_sub(written);
+                output.extend_from_slice(&samples[..samples.len().min(remaining)]);
+                output.len() - segment_start < segment_samples
+            })
+            .ok()?;
+        output.resize(segment_start + segment_samples, 0.0);
+    }
+    Some(output)
+}
+
+fn music_analysis_segment_starts(duration_ms: u64) -> [u64; MUSIC_ANALYSIS_SEGMENT_COUNT] {
+    let segment_ms = MUSIC_ANALYSIS_WINDOW_MS * MUSIC_ANALYSIS_WINDOWS_PER_SEGMENT as u64;
+    let latest_start = duration_ms.saturating_sub(segment_ms);
+    std::array::from_fn(|index| {
+        latest_start.saturating_mul(index as u64 + 1) / (MUSIC_ANALYSIS_SEGMENT_COUNT as u64 + 1)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,5 +207,14 @@ mod tests {
         assert_eq!(gain_from_loudness(-18.0), Some(-5.0));
         assert_eq!(gain_from_loudness(-28.0), Some(5.0));
         assert_eq!(gain_from_loudness(f64::NEG_INFINITY), None);
+    }
+
+    #[test]
+    fn analysis_windows_are_evenly_distributed_and_in_bounds() {
+        assert_eq!(music_analysis_segment_starts(500), [0; 6]);
+        assert_eq!(
+            music_analysis_segment_starts(9_925),
+            [1_000, 2_000, 3_000, 4_000, 5_000, 6_000]
+        );
     }
 }

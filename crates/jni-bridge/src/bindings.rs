@@ -55,6 +55,150 @@ pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_playFd(
     to_jboolean(engine().play_fd(fd as i32))
 }
 
+/// Play a progressive fabric media stream from a pipe/socket fd.
+///
+/// Expects the fabric media framing header (20 bytes) then compressed container
+/// bytes. Does **not** use seekable file-fd demux. Optional `meta_json` overlays
+/// presentation metadata (title/artist/album/lyrics/…); `cover` is optional
+/// artwork bytes.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_playMediaStreamFd<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    fd: jint,
+    start_paused: jboolean,
+    meta_json: JString<'local>,
+    cover: jni::objects::JByteArray<'local>,
+) -> jboolean {
+    use types::TrackMetadata;
+    use util::fd_io::duplicate_fd;
+    use util::stream_io::OwnedFdByteSource;
+
+    if fd < 0 {
+        return to_jboolean(false);
+    }
+    let Ok(owned) = duplicate_fd(fd as i32) else {
+        return to_jboolean(false);
+    };
+
+    // Strip MediaStreamHeader (generation:u64, flags:u32, byte_length:u64).
+    let mut header = [0u8; 20];
+    let mut filled = 0usize;
+    while filled < 20 {
+        #[cfg(windows)]
+        let count = (20 - filled) as u32;
+        #[cfg(not(windows))]
+        let count = (20 - filled) as libc::size_t;
+        let n = unsafe {
+            libc::read(
+                owned,
+                header[filled..].as_mut_ptr() as *mut libc::c_void,
+                count,
+            )
+        };
+        if n <= 0 {
+            unsafe {
+                libc::close(owned);
+            }
+            return to_jboolean(false);
+        }
+        filled += n as usize;
+    }
+    let byte_length = u64::from_be_bytes(header[12..20].try_into().unwrap_or([0; 8]));
+    let source: Box<dyn util::stream_io::MediaByteSource> = if byte_length > 0 {
+        Box::new(OwnedFdByteSource::with_byte_length(owned, byte_length))
+    } else {
+        Box::new(OwnedFdByteSource::new(owned))
+    };
+
+    let mut overlay = TrackMetadata::default();
+    if let Ok(js) = env.get_string(&meta_json) {
+        let text: String = js.into();
+        if !text.is_empty()
+            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+        {
+            overlay.title = value
+                .get("title")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            overlay.artist = value
+                .get("artist")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            overlay.album = value
+                .get("album")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            overlay.album_artist = value
+                .get("album_artist")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            overlay.genre = value
+                .get("genre")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            overlay.lyrics = value
+                .get("lyrics")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            overlay.year = value.get("year").and_then(|v| v.as_i64()).map(|v| v as i32);
+            overlay.track_number = value
+                .get("track_number")
+                .and_then(|v| v.as_i64())
+                .map(|v| v as i32);
+            overlay.disc_number = value
+                .get("disc_number")
+                .and_then(|v| v.as_i64())
+                .map(|v| v as i32);
+            overlay.duration_ms = value
+                .get("duration_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            overlay.sample_rate = value
+                .get("sample_rate")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32;
+            overlay.channels = value
+                .get("channels")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u16;
+            overlay.bit_rate = value
+                .get("bit_rate")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32;
+            overlay.replay_gain_db = value
+                .get("replay_gain_db")
+                .and_then(|v| v.as_f64())
+                .map(|v| v as f32);
+        }
+    }
+    if let Ok(bytes) = env.convert_byte_array(cover) {
+        if !bytes.is_empty() {
+            overlay.cover_art = Some(bytes);
+        }
+    }
+
+    let has_overlay = overlay.title.is_some()
+        || overlay.artist.is_some()
+        || overlay.album.is_some()
+        || overlay.lyrics.is_some()
+        || overlay.cover_art.is_some()
+        || overlay.duration_ms > 0;
+    to_jboolean(engine().play_media_stream(
+        source,
+        has_overlay.then_some(overlay),
+        start_paused != 0,
+    ))
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_pause(
     _env: JNIEnv,

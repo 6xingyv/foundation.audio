@@ -1,7 +1,8 @@
 //! FFmpeg-based audio source. Exposes a single `AudioSource` type that
-//! can be opened either from a filesystem path or from an already-open fd
-//! (Android ParcelFileDescriptor). Owns a unified metadata extraction
-//! pipeline and pushes decoded f32 interleaved samples into a ringbuf.
+//! can be opened from a filesystem path, an already-open fd (Android
+//! ParcelFileDescriptor), or a progressive [`MediaByteSource`] stream
+//! (fabric remote media). Owns a unified metadata extraction pipeline and
+//! pushes decoded f32 interleaved samples into a ringbuf.
 
 use ffmpeg_next::decoder::Audio;
 use ffmpeg_next::format::context::Input;
@@ -13,12 +14,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use types::TrackMetadata;
 use util::fd_io::FdFormatHandle;
+use util::stream_io::{MediaByteSource, StreamFormatHandle};
 use util::{log_e, log_i, log_w};
 
 const TAG: &str = "mf-source";
 
 mod metadata;
 pub use metadata::{probe_fd, probe_from_input, probe_path};
+pub use util::stream_io::MediaByteSource as ByteSource;
 
 pub struct AudioSource {
     format_ctx: Option<Input>,
@@ -27,6 +30,7 @@ pub struct AudioSource {
     target_sample_rate: u32,
     target_channels: u16,
     _fd_handle: Option<FdFormatHandle>,
+    _stream_handle: Option<StreamFormatHandle>,
 }
 
 // SAFETY: all FFmpeg contexts are exclusively owned by AudioSource and are
@@ -61,6 +65,7 @@ impl AudioSource {
                     target_sample_rate: metadata.sample_rate,
                     target_channels: metadata.channels,
                     _fd_handle: None,
+                    _stream_handle: None,
                 },
                 metadata,
             ))
@@ -80,6 +85,33 @@ impl AudioSource {
                 target_sample_rate: metadata.sample_rate,
                 target_channels: metadata.channels,
                 _fd_handle: Some(handle),
+                _stream_handle: None,
+            },
+            metadata,
+        ))
+    }
+
+    /// Open a progressive or in-memory media byte stream for demux/decode.
+    ///
+    /// This is the fabric remote path: the ability layer feeds compressed
+    /// container bytes from a reliable stream; foundation.audio never sees an
+    /// fd and never materializes the full object unless the source is seekable.
+    pub fn open_stream(
+        source: Box<dyn MediaByteSource>,
+    ) -> Result<(Self, TrackMetadata), ffmpeg_next::Error> {
+        let mut handle = StreamFormatHandle::open(source)?;
+        let format_ctx = handle.take_input()?;
+        let (decoder_ctx, metadata) = build_decoder_and_meta(&format_ctx)?;
+
+        Ok((
+            Self {
+                format_ctx: Some(format_ctx),
+                decoder_ctx,
+                resampler: None,
+                target_sample_rate: metadata.sample_rate,
+                target_channels: metadata.channels,
+                _fd_handle: None,
+                _stream_handle: Some(handle),
             },
             metadata,
         ))

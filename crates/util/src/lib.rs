@@ -117,3 +117,4 @@ pub mod __android {
 }
 
 pub mod fd_io;
+pub mod stream_io;

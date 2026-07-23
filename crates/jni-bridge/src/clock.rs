@@ -13,10 +13,15 @@ use super::state::{
 /// such as lyrics-ui can read the audio clock on its render thread without a
 /// Kotlin poll or a Java object allocation. `duration_ms == 0` means no active
 /// track and is reported as `false` by [mf_get_playback_clock].
+///
+/// Layout is append-only: new fields must be added at the end so older readers
+/// that only touch the prefix remain binary-compatible when rebuilt together.
 #[repr(C)]
 pub struct MfPlaybackClock {
     pub position_ms: u64,
     pub is_paused: u8,
+    /// Track duration in milliseconds (0 when no active track).
+    pub duration_ms: u64,
 }
 
 #[unsafe(no_mangle)]
@@ -37,16 +42,18 @@ pub extern "C" fn mf_get_playback_clock(out: *mut MfPlaybackClock) -> bool {
     } else {
         0
     };
+    let is_paused = state.is_paused.load(Ordering::Relaxed);
     // SAFETY: the caller owns a valid pointer to a C-compatible MfPlaybackClock.
     unsafe {
         *out = MfPlaybackClock {
             position_ms,
-            is_paused: state.is_paused.load(Ordering::Relaxed) as u8,
+            is_paused: is_paused as u8,
+            duration_ms,
         };
     }
     CLOCK_READ_SUCCESSES.fetch_add(1, Ordering::Relaxed);
     CLOCK_LAST_POSITION_MS.store(position_ms, Ordering::Relaxed);
-    CLOCK_LAST_PAUSED.store(state.is_paused.load(Ordering::Relaxed), Ordering::Relaxed);
+    CLOCK_LAST_PAUSED.store(is_paused, Ordering::Relaxed);
     true
 }
 

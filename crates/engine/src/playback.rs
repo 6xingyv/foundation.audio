@@ -10,6 +10,7 @@ use std::thread;
 use types::{PlayerState, TrackMetadata};
 use util::fd_io::{close_fd, duplicate_fd};
 use util::log_i;
+use util::stream_io::MediaByteSource;
 
 impl PlaybackEngine {
     pub fn pause(&self) {
@@ -113,6 +114,132 @@ impl PlaybackEngine {
         }
         let entry = self.queue.lock().unwrap().current_entry().unwrap();
         self.start_playback_locked(entry)
+    }
+
+    /// Play compressed media from a progressive byte stream (fabric remote).
+    ///
+    /// `overlay` carries application/protocol metadata (title, artist, album,
+    /// cover, lyrics, …). Container probe still supplies technical fields when
+    /// the overlay leaves them empty. Playback does not require a local fd.
+    pub fn play_media_stream(
+        &self,
+        source: Box<dyn MediaByteSource>,
+        overlay: Option<TrackMetadata>,
+        start_paused: bool,
+    ) -> bool {
+        let _transition = self.transition.lock().unwrap();
+        self.stop_locked();
+        self.clear_queue_locked();
+
+        let (media, mut metadata) = match AudioSource::open_stream(source) {
+            Ok(value) => value,
+            Err(error) => {
+                log_i!(TAG, "play_media_stream: open failed: {:?}", error);
+                return false;
+            }
+        };
+        if let Some(overlay) = overlay {
+            metadata = merge_track_metadata(metadata, overlay);
+        }
+        self.start_open_source_locked(media, metadata, 0, start_paused, true)
+    }
+
+    fn start_open_source_locked(
+        &self,
+        mut source: AudioSource,
+        mut metadata: TrackMetadata,
+        seek_ms: u64,
+        preserve_paused: bool,
+        new_logical_play: bool,
+    ) -> bool {
+        let preferred_rate = (metadata.sample_rate > 0).then_some(metadata.sample_rate);
+        let mut replacement = None;
+        let mut out_guard = self.output.lock().unwrap();
+        if out_guard.is_none() {
+            match AudioOutput::new(preferred_rate, self.shared_state.clone()) {
+                Ok(output) => replacement = Some(output),
+                Err(error) => {
+                    log_i!(TAG, "AudioOutput::new failed: {:?}", error);
+                    return false;
+                }
+            }
+        }
+        let out = replacement
+            .as_mut()
+            .or_else(|| out_guard.as_mut())
+            .expect("audio output must be available");
+        let sample_rate = out.sample_rate();
+        let channels = out.channels();
+        metadata.sample_rate = sample_rate;
+        metadata.channels = channels;
+
+        if seek_ms > 0 && source.seek_to_ms(seek_ms).is_err() {
+            log_i!(TAG, "start_open_source: seek failed");
+            return false;
+        }
+        source.set_targets(sample_rate, channels);
+
+        let cap = playback_buffer_capacity(sample_rate, channels);
+        let (mut prod, cons) = HeapRb::<f32>::new(cap).split();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let session = Arc::new(TrackSession::new(cancel, metadata.duration_ms));
+        let replay_gain = if self.settings.read().unwrap().replay_gain_enabled {
+            metadata.replay_gain_db
+        } else {
+            None
+        };
+        let renderer = out.renderer();
+        renderer.lock().unwrap().begin_track(
+            cons,
+            (seek_ms * sample_rate as u64) / 1000,
+            replay_gain,
+        );
+        if preserve_paused {
+            renderer.lock().unwrap().set_paused(true);
+        }
+
+        let cancel_dec = session.cancel_handle();
+        let decode_session = session.clone();
+        thread::spawn(move || {
+            let _ = source.decode_and_push(&mut prod, cancel_dec);
+            decode_session.mark_decoder_done();
+        });
+
+        self.cancel_current_session();
+        if let Some(output) = replacement.take() {
+            *out_guard = Some(output);
+        }
+        if !preserve_paused {
+            renderer.lock().unwrap().set_paused(false);
+        }
+
+        *self.current_metadata.write().unwrap() = Some(metadata.clone());
+        *self.state.write().unwrap() = if preserve_paused {
+            PlayerState::Paused
+        } else {
+            PlayerState::Playing
+        };
+        self.shared_state
+            .sample_rate
+            .store(sample_rate, Ordering::Relaxed);
+        self.shared_state
+            .duration_ms
+            .store(metadata.duration_ms, Ordering::Relaxed);
+        self.shared_state
+            .is_paused
+            .store(preserve_paused as u32, Ordering::Relaxed);
+        self.shared_state
+            .current_frame
+            .store((seek_ms * sample_rate as u64) / 1000, Ordering::Relaxed);
+        if new_logical_play {
+            self.shared_state
+                .playback_generation
+                .fetch_add(1, Ordering::Release);
+        }
+        *self.current_session.lock().unwrap() = Some(session.clone());
+        drop(out_guard);
+        self.spawn_watcher(session, renderer, sample_rate, channels);
+        true
     }
 
     pub(super) fn start_playback_locked(&self, item: QueueEntry) -> bool {
@@ -307,4 +434,58 @@ fn playback_buffer_capacity(sample_rate: u32, channels: u16) -> usize {
         .saturating_mul(channels.max(1) as usize)
         .saturating_mul(10)
         .max(1024)
+}
+
+/// Prefer explicit protocol/application metadata for presentation fields while
+/// keeping technical probe data when the overlay omits it.
+pub(crate) fn merge_track_metadata(
+    mut base: TrackMetadata,
+    overlay: TrackMetadata,
+) -> TrackMetadata {
+    if overlay.title.is_some() {
+        base.title = overlay.title;
+    }
+    if overlay.artist.is_some() {
+        base.artist = overlay.artist;
+    }
+    if overlay.album.is_some() {
+        base.album = overlay.album;
+    }
+    if overlay.album_artist.is_some() {
+        base.album_artist = overlay.album_artist;
+    }
+    if overlay.genre.is_some() {
+        base.genre = overlay.genre;
+    }
+    if overlay.year.is_some() {
+        base.year = overlay.year;
+    }
+    if overlay.track_number.is_some() {
+        base.track_number = overlay.track_number;
+    }
+    if overlay.disc_number.is_some() {
+        base.disc_number = overlay.disc_number;
+    }
+    if overlay.duration_ms > 0 {
+        base.duration_ms = overlay.duration_ms;
+    }
+    if overlay.sample_rate > 0 {
+        base.sample_rate = overlay.sample_rate;
+    }
+    if overlay.channels > 0 {
+        base.channels = overlay.channels;
+    }
+    if overlay.bit_rate > 0 {
+        base.bit_rate = overlay.bit_rate;
+    }
+    if overlay.replay_gain_db.is_some() {
+        base.replay_gain_db = overlay.replay_gain_db;
+    }
+    if overlay.cover_art.is_some() {
+        base.cover_art = overlay.cover_art;
+    }
+    if overlay.lyrics.is_some() {
+        base.lyrics = overlay.lyrics;
+    }
+    base
 }

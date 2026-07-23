@@ -66,14 +66,17 @@ object AudioEngine {
     /** Enable or disable EBU R128 gain normalization. */
     external fun setEbuR128Enabled(enabled: Boolean)
 
-    /** Backward-compatible alias for older callers. */
+    /**
+     * Backward-compatible alias for [setEbuR128Enabled]. New code should use
+     * the EBU R128 name.
+     */
     @Deprecated("Use setEbuR128Enabled")
     fun setReplayGainEnabled(enabled: Boolean) = setEbuR128Enabled(enabled)
 
     /** Set or clear the calculated EBU R128 gain for one queued item. */
     external fun setQueueEbuR128Gain(index: Int, gainDb: Float): Boolean
 
-    /** Backward-compatible alias for older callers. */
+    /** Backward-compatible alias for [setQueueEbuR128Gain]. */
     @Deprecated("Use setQueueEbuR128Gain")
     fun setQueueReplayGain(index: Int, gainDb: Float) =
         setQueueEbuR128Gain(index, gainDb)
@@ -81,9 +84,23 @@ object AudioEngine {
     /** Returns track gains followed by the jointly-gated EBU R128 album gain. */
     external fun calculateEbuR128Album(fds: IntArray): FloatArray?
 
-    /** Backward-compatible alias for older callers. */
+    /** Backward-compatible alias for [calculateEbuR128Album]. */
     @Deprecated("Use calculateEbuR128Album")
     fun calculateReplayGainAlbum(fds: IntArray) = calculateEbuR128Album(fds)
+
+    /**
+     * Provides eighteen native-owned, 16 kHz mono YAMNet windows to [block]. The
+     * direct PCM buffer is valid only for the duration of the callback.
+     */
+    fun <T> withMusicAnalysisPcm(fd: Int, block: (ByteBuffer) -> T): T? {
+        val buffer = decodeMusicAnalysisPcm(fd) ?: return null
+        return try {
+            buffer.order(ByteOrder.nativeOrder())
+            block(buffer)
+        } finally {
+            releaseMusicAnalysisPcm(buffer)
+        }
+    }
 
     /** Prefer this typed overload in application code. */
     fun setPlayMode(mode: PlayMode) = setPlayMode(mode.nativeValue)
@@ -157,4 +174,6 @@ object AudioEngine {
     private external fun getPlaybackStatusDirect(buffer: ByteBuffer): Boolean
     private external fun extractMetadataFdDirect(fd: Int): ByteBuffer?
     private external fun releaseMetadataBuffer(buffer: ByteBuffer)
+    private external fun decodeMusicAnalysisPcm(fd: Int): ByteBuffer?
+    private external fun releaseMusicAnalysisPcm(buffer: ByteBuffer)
 }
