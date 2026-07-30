@@ -8,7 +8,7 @@
 //!    play does not multiply source uplink without need.
 //! 4. Keep media off the control/datagram paths; feedback stays latest-state.
 
-use crate::protocol::MediaDeliveryPolicy;
+use crate::protocol::{ContentHash, MediaDeliveryPolicy};
 
 /// Planning inputs known before opening media streams.
 #[derive(Clone, Debug)]
@@ -128,28 +128,78 @@ pub struct MediaStreamHeader {
     pub generation: u64,
     pub flags: u32,
     pub byte_length: u64,
+    /// Media-timeline position (ms) at which byte 0 of this stream begins.
+    /// `0` for a stream that starts at the top of the track. A seek on a
+    /// progressive source restarts delivery on a fresh stream whose header
+    /// carries the new position — the renderer re-attaches there and the old
+    /// stream (including in-flight bytes) is discarded.
+    pub start_position_ms: u64,
 }
 
 impl MediaStreamHeader {
     pub const FLAG_COMPRESSED_CONTAINER: u32 = 1;
     pub const FLAG_END_OF_OBJECT: u32 = 1 << 1;
 
-    pub fn to_bytes(self) -> [u8; 20] {
-        let mut out = [0u8; 20];
+    /// Serialized size (generation · flags · byte_length · start_position_ms).
+    pub const LEN: usize = 8 + 4 + 8 + 8;
+
+    pub fn to_bytes(self) -> [u8; Self::LEN] {
+        let mut out = [0u8; Self::LEN];
         out[0..8].copy_from_slice(&self.generation.to_be_bytes());
         out[8..12].copy_from_slice(&self.flags.to_be_bytes());
         out[12..20].copy_from_slice(&self.byte_length.to_be_bytes());
+        out[20..28].copy_from_slice(&self.start_position_ms.to_be_bytes());
         out
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < 20 {
+        if bytes.len() < Self::LEN {
             return None;
         }
         Some(Self {
             generation: u64::from_be_bytes(bytes[0..8].try_into().ok()?),
             flags: u32::from_be_bytes(bytes[8..12].try_into().ok()?),
             byte_length: u64::from_be_bytes(bytes[12..20].try_into().ok()?),
+            start_position_ms: u64::from_be_bytes(bytes[20..28].try_into().ok()?),
+        })
+    }
+}
+
+/// Framing for one content-addressed asset (cover art, long lyrics) delivered on
+/// a dedicated unidirectional data-plane stream (task 2), off the control plane.
+///
+/// Layout: 32-byte `hash` · 2-byte big-endian `mime_len` · 8-byte big-endian
+/// `byte_length`, then `mime_len` UTF-8 mime bytes, then `byte_length` payload
+/// bytes. The renderer verifies the hash after reassembly.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AssetStreamHeader {
+    pub hash: ContentHash,
+    pub mime_len: u16,
+    pub byte_length: u64,
+}
+
+impl AssetStreamHeader {
+    /// Fixed-size prefix length (hash + mime_len + byte_length).
+    pub const PREFIX_LEN: usize = 32 + 2 + 8;
+
+    pub fn to_prefix(&self) -> [u8; Self::PREFIX_LEN] {
+        let mut out = [0u8; Self::PREFIX_LEN];
+        out[0..32].copy_from_slice(&self.hash);
+        out[32..34].copy_from_slice(&self.mime_len.to_be_bytes());
+        out[34..42].copy_from_slice(&self.byte_length.to_be_bytes());
+        out
+    }
+
+    pub fn from_prefix(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < Self::PREFIX_LEN {
+            return None;
+        }
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(&bytes[0..32]);
+        Some(Self {
+            hash,
+            mime_len: u16::from_be_bytes(bytes[32..34].try_into().ok()?),
+            byte_length: u64::from_be_bytes(bytes[34..42].try_into().ok()?),
         })
     }
 }
@@ -200,7 +250,19 @@ mod tests {
             generation: 42,
             flags: MediaStreamHeader::FLAG_COMPRESSED_CONTAINER,
             byte_length: 99,
+            start_position_ms: 123_456,
         };
         assert_eq!(MediaStreamHeader::from_bytes(&header.to_bytes()), Some(header));
+    }
+
+    #[test]
+    fn asset_stream_header_round_trip() {
+        let header = AssetStreamHeader {
+            hash: [4u8; 32],
+            mime_len: 10,
+            byte_length: 512_000,
+        };
+        assert_eq!(AssetStreamHeader::from_prefix(&header.to_prefix()), Some(header));
+        assert!(AssetStreamHeader::from_prefix(&[0u8; 8]).is_none());
     }
 }

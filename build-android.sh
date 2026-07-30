@@ -45,7 +45,7 @@ DECODERS=(
 # configure scripts require LF. Normalize only for the duration of this build
 # and restore the checkout afterwards so the submodule is not left dirty.
 CRLF_SHELL_FILES=()
-if [[ "$HOST_PLATFORM" == "windows-x86_64" ]]; then
+if [ -d "$FFMPEG_SOURCE_DIR" ]; then
     for relative_path in \
         configure \
         ffbuild/libversion.sh \
@@ -130,6 +130,8 @@ COMMON_OPTIONS="
     --enable-parser=opus
     --enable-parser=tak
     --enable-parser=vorbis
+    --enable-muxer=matroska
+    --enable-bsf=aac_adtstoasc
     "
 TOOLCHAIN_PREFIX="${NDK_PATH}/toolchains/llvm/prebuilt/${HOST_PLATFORM}/bin"
 export PATH="${NDK_PATH}/prebuilt/${HOST_PLATFORM}/bin:${PATH}"

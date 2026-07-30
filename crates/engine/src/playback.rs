@@ -3,7 +3,7 @@ use queue::QueueEntry;
 use renderer::AudioOutput;
 use ringbuf::HeapRb;
 use ringbuf::traits::Split;
-use source::AudioSource;
+use source::{AudioSource, SilenceTimeline, StreamOpenParams};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -19,9 +19,11 @@ impl PlaybackEngine {
             return;
         }
         if let Some(out) = self.output.lock().unwrap().as_ref() {
+            let frames = fade_frames(out.sample_rate(), PAUSE_FADE_MS);
             let renderer = out.renderer();
             if let Ok(mut renderer) = renderer.lock() {
-                renderer.set_paused(true);
+                // Ramp down over ~100 ms and auto-pause at silence (no click).
+                renderer.fade_out_and_pause(frames);
             }
         }
         *self.state.write().unwrap() = PlayerState::Paused;
@@ -34,9 +36,11 @@ impl PlaybackEngine {
             return;
         }
         if let Some(out) = self.output.lock().unwrap().as_ref() {
+            let frames = fade_frames(out.sample_rate(), PAUSE_FADE_MS);
             let renderer = out.renderer();
             if let Ok(mut renderer) = renderer.lock() {
-                renderer.set_paused(false);
+                // Un-pause and ramp back up from the current gain (no click).
+                renderer.resume_faded(frames);
             }
         }
         *self.state.write().unwrap() = PlayerState::Playing;
@@ -84,7 +88,51 @@ impl PlaybackEngine {
         } else {
             position_ms
         };
-        self.start_playback_at_locked(item, position_ms)
+        // With silence removal the UI timeline is the trimmed one; translate it
+        // back to the container position the decoder has to seek to.
+        let container_ms = self.container_ms_for(position_ms);
+        let display_ms = (container_ms != position_ms).then_some(position_ms);
+        self.start_playback_at_locked(item, container_ms, display_ms)
+    }
+
+    /// Rebase the playback position after an out-of-band seek on a progressive
+    /// stream (the fabric source repositions the stream itself; this engine
+    /// cannot). Drops the buffered pre-seek audio and jumps the frame counter so
+    /// reported position matches the content that is about to arrive. Returns
+    /// false when nothing is playing.
+    pub fn rebase_stream_position(&self, position_ms: u64) -> bool {
+        let _transition = self.transition.lock().unwrap();
+        if self.current_session.lock().unwrap().is_none() {
+            return false;
+        }
+        let Some(out) = self.output.lock().unwrap().as_ref().map(|out| {
+            (out.renderer(), out.sample_rate())
+        }) else {
+            return false;
+        };
+        let (renderer, sample_rate) = out;
+        let frame = position_ms.saturating_mul(u64::from(sample_rate)) / 1000;
+        renderer
+            .lock()
+            .unwrap()
+            .rebase_lead(frame, fade_frames(sample_rate, SEEK_FADE_MS));
+        self.shared_state.current_frame.store(frame, Ordering::Relaxed);
+        true
+    }
+
+    /// Translate a trimmed-timeline position into a container position using the
+    /// current track's silence map. Identity when silence removal is off.
+    fn container_ms_for(&self, trimmed_ms: u64) -> u64 {
+        let session = self.current_session.lock().unwrap().clone();
+        let Some(timeline) = session.and_then(|session| session.silence_timeline()) else {
+            return trimmed_ms;
+        };
+        let sample_rate = u64::from(self.shared_state.sample_rate.load(Ordering::Relaxed).max(1));
+        let trimmed_frame = trimmed_ms.saturating_mul(sample_rate) / 1000;
+        timeline
+            .container_frame_for(trimmed_frame)
+            .saturating_mul(1000)
+            / sample_rate
     }
 
     pub fn play_path(&self, path: String) -> bool {
@@ -121,11 +169,14 @@ impl PlaybackEngine {
     /// `overlay` carries application/protocol metadata (title, artist, album,
     /// cover, lyrics, …). Container probe still supplies technical fields when
     /// the overlay leaves them empty. Playback does not require a local fd.
+    /// `start_position_ms` lets a fabric source hand over at its own playhead
+    /// instead of restarting the track on the renderer.
     pub fn play_media_stream(
         &self,
         source: Box<dyn MediaByteSource>,
         overlay: Option<TrackMetadata>,
         start_paused: bool,
+        start_position_ms: u64,
     ) -> bool {
         let _transition = self.transition.lock().unwrap();
         self.stop_locked();
@@ -141,7 +192,35 @@ impl PlaybackEngine {
         if let Some(overlay) = overlay {
             metadata = merge_track_metadata(metadata, overlay);
         }
-        self.start_open_source_locked(media, metadata, 0, start_paused, true)
+        self.start_open_source_locked(media, metadata, start_position_ms, start_paused, true)
+    }
+
+    /// Zero-probe variant of [`play_media_stream`](Self::play_media_stream): the
+    /// caller passes the exact container/codec parameters announced by the
+    /// source so FFmpeg starts without a blind stream probe (task 1).
+    pub fn play_media_stream_with_params(
+        &self,
+        source: Box<dyn MediaByteSource>,
+        params: &StreamOpenParams,
+        overlay: Option<TrackMetadata>,
+        start_paused: bool,
+        start_position_ms: u64,
+    ) -> bool {
+        let _transition = self.transition.lock().unwrap();
+        self.stop_locked();
+        self.clear_queue_locked();
+
+        let (media, mut metadata) = match AudioSource::open_stream_with_params(source, params) {
+            Ok(value) => value,
+            Err(error) => {
+                log_i!(TAG, "play_media_stream_with_params: open failed: {:?}", error);
+                return false;
+            }
+        };
+        if let Some(overlay) = overlay {
+            metadata = merge_track_metadata(metadata, overlay);
+        }
+        self.start_open_source_locked(media, metadata, start_position_ms, start_paused, true)
     }
 
     fn start_open_source_locked(
@@ -173,26 +252,51 @@ impl PlaybackEngine {
         metadata.sample_rate = sample_rate;
         metadata.channels = channels;
 
-        if seek_ms > 0 && source.seek_to_ms(seek_ms).is_err() {
-            log_i!(TAG, "start_open_source: seek failed");
-            return false;
-        }
+        // Targets first: the progressive-stream fallback below counts output
+        // frames, so it needs the resampler configuration.
         source.set_targets(sample_rate, channels);
+        if seek_ms > 0 && source.seek_to_ms(seek_ms).is_err() {
+            // Fabric media streams have no seek callback. Decode-and-discard is
+            // the only way to honour a start offset there, and it is what makes
+            // "cast from where this device is playing" work at all.
+            match source.skip_forward_ms(seek_ms) {
+                Ok(reached) => log_i!(TAG, "start_open_source: skipped forward to {}ms", reached),
+                Err(error) => {
+                    log_i!(TAG, "start_open_source: seek and skip failed: {:?}", error);
+                    return false;
+                }
+            }
+        }
+
+        // Decode-side silence removal (opt-in). Only audible audio reaches the
+        // ring buffer, so the rendered frame count is already the trimmed
+        // timeline; the map lets seeks translate back to container positions.
+        let silence = self.settings.read().unwrap().silence;
+        let silence_timeline = silence.enabled.then(|| Arc::new(SilenceTimeline::new()));
+        if let Some(timeline) = &silence_timeline {
+            source.set_silence_removal(silence, timeline.clone());
+        }
 
         let cap = playback_buffer_capacity(sample_rate, channels);
         let (mut prod, cons) = HeapRb::<f32>::new(cap).split();
         let cancel = Arc::new(AtomicBool::new(false));
-        let session = Arc::new(TrackSession::new(cancel, metadata.duration_ms));
+        let session = Arc::new(TrackSession::new(
+            cancel,
+            metadata.duration_ms,
+            silence_timeline.clone(),
+        ));
         let replay_gain = if self.settings.read().unwrap().replay_gain_enabled {
             metadata.replay_gain_db
         } else {
             None
         };
         let renderer = out.renderer();
+        let renderer_shared = out.renderer_shared();
         renderer.lock().unwrap().begin_track(
             cons,
             (seek_ms * sample_rate as u64) / 1000,
             replay_gain,
+            0, // fresh/stream start: no seek fade
         );
         if preserve_paused {
             renderer.lock().unwrap().set_paused(true);
@@ -200,10 +304,28 @@ impl PlaybackEngine {
 
         let cancel_dec = session.cancel_handle();
         let decode_session = session.clone();
-        thread::spawn(move || {
+        let decode_shared = self.shared_state.clone();
+        let decode_timeline = silence_timeline.clone();
+        let decoder = thread::spawn(move || {
             let _ = source.decode_and_push(&mut prod, cancel_dec);
+            // With silence trimmed away the real length is only known now, so
+            // publish the trimmed duration instead of the container's.
+            if let Some(timeline) = &decode_timeline
+                && !decode_session.is_cancelled()
+                && let Some(frames) = timeline.trimmed_frames()
+            {
+                let trimmed_ms = frames.saturating_mul(1000) / u64::from(sample_rate.max(1));
+                decode_shared
+                    .duration_ms
+                    .store(trimmed_ms, Ordering::Relaxed);
+            }
             decode_session.mark_decoder_done();
         });
+        // Let the audio callback wake this decoder when it frees ring space (task 5).
+        renderer
+            .lock()
+            .unwrap()
+            .set_producer_thread(Some(decoder.thread().clone()));
 
         self.cancel_current_session();
         if let Some(output) = replacement.take() {
@@ -238,18 +360,35 @@ impl PlaybackEngine {
         }
         *self.current_session.lock().unwrap() = Some(session.clone());
         drop(out_guard);
-        self.spawn_watcher(session, renderer, sample_rate, channels);
+        self.spawn_watcher(session, renderer, renderer_shared, sample_rate, channels);
         true
     }
 
     pub(super) fn start_playback_locked(&self, item: QueueEntry) -> bool {
-        self.start_playback_at_locked_with_output(item, 0, false, false, true)
+        self.start_playback_at_locked_with_output(item, 0, false, false, true, 0, None)
     }
 
-    pub(super) fn start_playback_at_locked(&self, item: QueueEntry, seek_ms: u64) -> bool {
-        self.start_playback_at_locked_with_output(item, seek_ms, false, false, false)
+    /// `container_ms` addresses the source; `display_ms` is the position on the
+    /// trimmed timeline when silence removal makes the two differ.
+    pub(super) fn start_playback_at_locked(
+        &self,
+        item: QueueEntry,
+        container_ms: u64,
+        display_ms: Option<u64>,
+    ) -> bool {
+        // Fade the audio back in after the seek discontinuity (default 50 ms).
+        self.start_playback_at_locked_with_output(
+            item,
+            container_ms,
+            false,
+            false,
+            false,
+            SEEK_FADE_MS,
+            display_ms,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn start_playback_at_locked_with_output(
         &self,
         item: QueueEntry,
@@ -257,6 +396,10 @@ impl PlaybackEngine {
         rebuild_output: bool,
         preserve_paused: bool,
         new_logical_play: bool,
+        fade_in_ms: u32,
+        // Position to show on the (trimmed) playback timeline when it differs
+        // from `seek_ms`, which addresses the container.
+        display_ms: Option<u64>,
     ) -> bool {
         log_i!(
             TAG,
@@ -315,11 +458,24 @@ impl PlaybackEngine {
         }
         source.set_targets(sample_rate, channels);
 
+        // Decode-side silence removal (opt-in). Only audible audio reaches the
+        // ring buffer, so the rendered frame count is already the trimmed
+        // timeline; the map lets seeks translate back to container positions.
+        let silence = self.settings.read().unwrap().silence;
+        let silence_timeline = silence.enabled.then(|| Arc::new(SilenceTimeline::new()));
+        if let Some(timeline) = &silence_timeline {
+            source.set_silence_removal(silence, timeline.clone());
+        }
+
         let cap = playback_buffer_capacity(sample_rate, channels);
         let (mut prod, cons) = HeapRb::<f32>::new(cap).split();
 
         let cancel = Arc::new(AtomicBool::new(false));
-        let session = Arc::new(TrackSession::new(cancel, metadata.duration_ms));
+        let session = Arc::new(TrackSession::new(
+            cancel,
+            metadata.duration_ms,
+            silence_timeline.clone(),
+        ));
 
         let replay_gain = if self.settings.read().unwrap().replay_gain_enabled {
             metadata.replay_gain_db
@@ -327,10 +483,12 @@ impl PlaybackEngine {
             None
         };
         let renderer = out.renderer();
+        let renderer_shared = out.renderer_shared();
         renderer.lock().unwrap().begin_track(
             cons,
-            (seek_ms * sample_rate as u64) / 1000,
+            (display_ms.unwrap_or(seek_ms) * sample_rate as u64) / 1000,
             replay_gain,
+            fade_frames(sample_rate, fade_in_ms),
         );
         if replacing_output || preserve_paused {
             // A newly opened stream starts immediately. Hold it silent until
@@ -340,10 +498,28 @@ impl PlaybackEngine {
 
         let cancel_dec = session.cancel_handle();
         let decode_session = session.clone();
-        thread::spawn(move || {
+        let decode_shared = self.shared_state.clone();
+        let decode_timeline = silence_timeline.clone();
+        let decoder = thread::spawn(move || {
             let _ = source.decode_and_push(&mut prod, cancel_dec);
+            // With silence trimmed away the real length is only known now, so
+            // publish the trimmed duration instead of the container's.
+            if let Some(timeline) = &decode_timeline
+                && !decode_session.is_cancelled()
+                && let Some(frames) = timeline.trimmed_frames()
+            {
+                let trimmed_ms = frames.saturating_mul(1000) / u64::from(sample_rate.max(1));
+                decode_shared
+                    .duration_ms
+                    .store(trimmed_ms, Ordering::Relaxed);
+            }
             decode_session.mark_decoder_done();
         });
+        // Let the audio callback wake this decoder when it frees ring space (task 5).
+        renderer
+            .lock()
+            .unwrap()
+            .set_producer_thread(Some(decoder.thread().clone()));
 
         // Keep the old track and output alive until their replacements have
         // opened successfully. Failed route switches therefore do not stop
@@ -385,7 +561,7 @@ impl PlaybackEngine {
 
         drop(out_guard);
 
-        self.spawn_watcher(session, renderer, sample_rate, channels);
+        self.spawn_watcher(session, renderer, renderer_shared, sample_rate, channels);
         true
     }
 }
@@ -427,6 +603,16 @@ pub(crate) fn open_source_for_item(
         metadata.replay_gain_db = entry.replay_gain_db();
     }
     Ok((source, metadata))
+}
+
+/// Default play/pause gain-fade duration.
+const PAUSE_FADE_MS: u32 = 100;
+/// Default post-seek fade-in duration.
+const SEEK_FADE_MS: u32 = 50;
+
+/// Convert a fade duration in milliseconds to output frames.
+fn fade_frames(sample_rate: u32, ms: u32) -> u64 {
+    (u64::from(sample_rate) * u64::from(ms)) / 1000
 }
 
 fn playback_buffer_capacity(sample_rate: u32, channels: u16) -> usize {

@@ -96,11 +96,51 @@ impl TryFrom<i32> for PlayMode {
 
 pub const MAX_CROSSFADE_DURATION_MS: u32 = 60_000;
 
+/// Silence removal ("skip silence") configuration.
+///
+/// Leading and trailing silence are trimmed outright; a mid-track silent run
+/// longer than [`min_silence_ms`](Self::min_silence_ms) is collapsed, while
+/// shorter gaps are kept so natural pauses survive. Off by default — when
+/// disabled the decode path is byte-identical to plain playback.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SilenceSettings {
+    pub enabled: bool,
+    /// Samples quieter than this count as silence.
+    pub threshold_dbfs: f32,
+    /// Mid-track silence longer than this is collapsed.
+    pub min_silence_ms: u32,
+}
+
+impl Default for SilenceSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            threshold_dbfs: -50.0,
+            min_silence_ms: 500,
+        }
+    }
+}
+
+impl SilenceSettings {
+    /// Linear amplitude corresponding to [`threshold_dbfs`](Self::threshold_dbfs).
+    #[must_use]
+    pub fn threshold_linear(&self) -> f32 {
+        10.0_f32.powf(self.threshold_dbfs / 20.0)
+    }
+
+    /// Minimum collapsible silence expressed in frames at `sample_rate`.
+    #[must_use]
+    pub fn min_silence_frames(&self, sample_rate: u32) -> u64 {
+        (u64::from(sample_rate) * u64::from(self.min_silence_ms)) / 1000
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PlaybackSettings {
     pub crossfade_duration_ms: u32,
     pub replay_gain_enabled: bool,
     pub play_mode: PlayMode,
+    pub silence: SilenceSettings,
 }
 
 impl Default for PlaybackSettings {
@@ -109,6 +149,7 @@ impl Default for PlaybackSettings {
             crossfade_duration_ms: 5000,
             replay_gain_enabled: false,
             play_mode: PlayMode::None,
+            silence: SilenceSettings::default(),
         }
     }
 }
@@ -125,6 +166,10 @@ pub struct SharedEngineState {
     pub playback_generation: AtomicU64,
     /// RMS of the PCM handed to the output device, encoded as f32 bits.
     pub rms_level: AtomicU32,
+    /// Decoded-but-unrendered samples in the lead ring buffer.
+    pub buffered_samples: AtomicU64,
+    /// Output callbacks that could not be fully served from the ring buffer.
+    pub underruns: AtomicU64,
 }
 
 impl SharedEngineState {
@@ -136,6 +181,8 @@ impl SharedEngineState {
             duration_ms: AtomicU64::new(0),
             playback_generation: AtomicU64::new(0),
             rms_level: AtomicU32::new(0.0f32.to_bits()),
+            buffered_samples: AtomicU64::new(0),
+            underruns: AtomicU64::new(0),
         }
     }
 }

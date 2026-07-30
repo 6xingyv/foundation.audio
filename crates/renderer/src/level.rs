@@ -26,10 +26,11 @@ pub(super) fn publish_rms(
     let (rms, peak) = if samples.is_empty() {
         (0.0, 0.0)
     } else {
-        let sum = samples.iter().map(|sample| sample * sample).sum::<f32>();
-        let peak = samples
-            .iter()
-            .fold(0.0f32, |value, sample| value.max(sample.abs()));
+        // Single pass over the buffer on the realtime thread: sum-of-squares and
+        // peak together instead of two iterations.
+        let (sum, peak) = samples.iter().fold((0.0f32, 0.0f32), |(sum, peak), &sample| {
+            (sum + sample * sample, peak.max(sample.abs()))
+        });
         ((sum / samples.len() as f32).sqrt(), peak)
     };
     let target = normalized_visual_level(rms, peak);

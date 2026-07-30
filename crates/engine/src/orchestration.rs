@@ -2,8 +2,9 @@
 //! `lib.rs` to keep the public engine surface readable.
 
 use crate::{PlaybackEngine, TAG, open_source_for_item};
-use renderer::Renderer;
+use renderer::{Renderer, RendererShared};
 use ringbuf::HeapRb;
+use source::SilenceTimeline;
 use ringbuf::traits::Split;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,15 +17,27 @@ pub struct TrackSession {
     pub duration_ms: u64,
     cancel: Arc<AtomicBool>,
     decoder_done: AtomicBool,
+    /// Trimmed↔container map when silence removal is active, so seeks against
+    /// the trimmed timeline can be translated back to a container position.
+    silence_timeline: Option<Arc<SilenceTimeline>>,
 }
 
 impl TrackSession {
-    pub fn new(cancel: Arc<AtomicBool>, duration_ms: u64) -> Self {
+    pub fn new(
+        cancel: Arc<AtomicBool>,
+        duration_ms: u64,
+        silence_timeline: Option<Arc<SilenceTimeline>>,
+    ) -> Self {
         Self {
             duration_ms,
             cancel,
             decoder_done: AtomicBool::new(false),
+            silence_timeline,
         }
+    }
+
+    pub fn silence_timeline(&self) -> Option<Arc<SilenceTimeline>> {
+        self.silence_timeline.clone()
     }
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Release);
@@ -43,10 +56,12 @@ impl TrackSession {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn trigger_crossfade(
     engine: &PlaybackEngine,
     session: &Arc<TrackSession>,
     renderer: &Arc<Mutex<Renderer>>,
+    renderer_shared: &Arc<RendererShared>,
     sample_rate: u32,
     channels: u16,
     cross_start_frame: u64,
@@ -84,6 +99,12 @@ pub(crate) fn trigger_crossfade(
     meta_b.sample_rate = sample_rate;
     meta_b.channels = channels;
 
+    let silence = engine.settings.read().unwrap().silence;
+    let silence_timeline = silence.enabled.then(|| Arc::new(SilenceTimeline::new()));
+    if let Some(timeline) = &silence_timeline {
+        source_b.set_silence_removal(silence, timeline.clone());
+    }
+
     let cap = (sample_rate as usize)
         .saturating_mul(channels.max(1) as usize)
         .saturating_mul(10)
@@ -91,13 +112,18 @@ pub(crate) fn trigger_crossfade(
     let (mut prod_b, cons_b) = HeapRb::<f32>::new(cap).split();
 
     let xfade_cancel = Arc::new(AtomicBool::new(false));
-    let new_session = Arc::new(TrackSession::new(xfade_cancel.clone(), meta_b.duration_ms));
+    let new_session = Arc::new(TrackSession::new(
+        xfade_cancel.clone(),
+        meta_b.duration_ms,
+        silence_timeline,
+    ));
     let xfade_cancel_dec = xfade_cancel.clone();
     let decode_session = new_session.clone();
-    thread::spawn(move || {
+    let follow_decoder = thread::spawn(move || {
         let _ = source_b.decode_and_push(&mut prod_b, xfade_cancel_dec);
         decode_session.mark_decoder_done();
     });
+    let follow_producer = follow_decoder.thread().clone();
 
     let cross_frames = (sample_rate as u64 * xfade_ms) / 1000;
     let replay_gain = if engine.settings.read().unwrap().replay_gain_enabled {
@@ -105,10 +131,13 @@ pub(crate) fn trigger_crossfade(
     } else {
         None
     };
-    renderer
-        .lock()
-        .unwrap()
-        .begin_crossfade(cross_start_frame, cross_frames, cons_b, replay_gain);
+    renderer.lock().unwrap().begin_crossfade(
+        cross_start_frame,
+        cross_frames,
+        cons_b,
+        replay_gain,
+        follow_producer,
+    );
 
     // Advance queue index NOW (not after xfade completes) so UI and the
     // engine's notion of "current track" stay consistent with the audio.
@@ -135,6 +164,7 @@ pub(crate) fn trigger_crossfade(
     *engine.current_session.lock().unwrap() = Some(new_session.clone());
 
     let renderer_c = renderer.clone();
+    let renderer_shared_c = renderer_shared.clone();
     let engine_handle = engine.arc_self();
     let new_session_c = new_session.clone();
     let old_session = session.clone();
@@ -145,14 +175,11 @@ pub(crate) fn trigger_crossfade(
                 old_session.cancel();
                 return;
             }
-            let (lead_frame, follow_frame, is_paused) = {
-                let renderer = renderer_c.lock().unwrap();
-                (
-                    renderer.current_frame(),
-                    renderer.crossfade_follow_frame().unwrap_or(0),
-                    renderer.is_paused(),
-                )
-            };
+            // Lock-free reads; do not contend the renderer mutex with the
+            // realtime callback during the crossfade.
+            let lead_frame = renderer_shared_c.current_frame();
+            let follow_frame = renderer_shared_c.crossfade_follow_frame().unwrap_or(0);
+            let is_paused = renderer_shared_c.is_paused();
             engine_handle
                 .shared_state
                 .current_frame
@@ -193,7 +220,13 @@ pub(crate) fn trigger_crossfade(
             PlayerState::Playing
         };
 
-        engine_handle.spawn_watcher(new_session_c.clone(), renderer_c, sample_rate, channels);
+        engine_handle.spawn_watcher(
+            new_session_c.clone(),
+            renderer_c,
+            renderer_shared_c,
+            sample_rate,
+            channels,
+        );
     });
     true
 }

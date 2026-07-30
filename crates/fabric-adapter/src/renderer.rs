@@ -8,9 +8,14 @@
 //!   SessionClock bridge). Local resume uses process monotonic time only.
 
 use crate::assets::{AssetAssembler, AssetBlob, AssetCache};
-use crate::protocol::{AudioControlMessage, AudioFeedbackDatagram, ContentHash, TrackMetaWire};
+use crate::protocol::{
+    AudioControlMessage, AudioStreamParameters, ContentHash, TrackMetaWire,
+};
+#[cfg(feature = "engine-adapter")]
+use crate::protocol::AudioFeedbackDatagram;
 use crate::time::{GroupClock, GroupInstantNs, LocalInstantNs, ProcessMonotonicClock};
-use crate::transport::MediaStreamBody;
+use crate::transport::{MediaStreamBody, read_asset_stream_object};
+#[cfg(feature = "engine-adapter")]
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,7 +42,12 @@ pub struct AudioRendererEngine<C: GroupClock> {
     pending_start_local_ns: AtomicU64,
     track_meta: Mutex<Option<TrackMetaWire>>,
     cover: Mutex<Option<Vec<u8>>>,
+    cover_url: Mutex<Option<String>>,
     lyrics: Mutex<Option<String>>,
+    /// Zero-probe decode parameters from the latest `TrackAnnounce` (task 1).
+    decode_params: Mutex<Option<AudioStreamParameters>>,
+    /// Playhead handover position from the latest `TrackAnnounce`.
+    start_position_ms: AtomicU64,
     participant_id: String,
 }
 
@@ -52,7 +62,10 @@ impl<C: GroupClock> AudioRendererEngine<C> {
             pending_start_local_ns: AtomicU64::new(0),
             track_meta: Mutex::new(None),
             cover: Mutex::new(None),
+            cover_url: Mutex::new(None),
             lyrics: Mutex::new(None),
+            decode_params: Mutex::new(None),
+            start_position_ms: AtomicU64::new(0),
             participant_id: participant_id.into(),
         }
     }
@@ -78,6 +91,35 @@ impl<C: GroupClock> AudioRendererEngine<C> {
         self.cover.lock().unwrap().clone()
     }
 
+    /// External cover URL from the current `TrackAnnounce`, if any (task 2). The
+    /// app fetches artwork off-fabric; the renderer never pulls cover bytes.
+    pub fn current_cover_url(&self) -> Option<String> {
+        self.cover_url.lock().unwrap().clone()
+    }
+
+    /// Exact decode parameters announced for the current track, used to start
+    /// FFmpeg without a blind stream probe (task 1). `None` ⇒ fall back to probing.
+    pub fn decode_params(&self) -> Option<AudioStreamParameters> {
+        self.decode_params.lock().unwrap().clone()
+    }
+
+    /// Playhead handover position (ms) announced for the current track.
+    pub fn start_position_ms(&self) -> u64 {
+        self.start_position_ms.load(Ordering::Acquire)
+    }
+
+    /// Read a framed asset from an inbound unidirectional data-plane stream and
+    /// install it as cover/lyrics (task 2). Returns the verified content hash.
+    pub fn accept_asset_stream<R: Read>(&self, mut reader: R) -> Result<ContentHash, String> {
+        let (hash, mime, bytes) =
+            read_asset_stream_object(&mut reader).map_err(|e| e.to_string())?;
+        if crate::assets::hash_bytes(&bytes) != hash {
+            return Err("asset hash mismatch".into());
+        }
+        self.install_asset(hash, AssetBlob { mime, bytes });
+        Ok(hash)
+    }
+
     pub fn current_lyrics(&self) -> Option<String> {
         self.lyrics
             .lock()
@@ -94,13 +136,22 @@ impl<C: GroupClock> AudioRendererEngine<C> {
                 meta,
                 cover_hash,
                 lyrics_hash,
-                ..
+                cover_url,
+                media,
             } => {
                 self.generation.store(generation, Ordering::Release);
                 if let Some(lyrics) = meta.lyrics.clone() {
                     *self.lyrics.lock().unwrap() = Some(lyrics);
                 }
                 *self.track_meta.lock().unwrap() = Some(meta);
+                // Zero-probe: remember exact decode params so media attach can
+                // configure FFmpeg without a 32 MiB blind probe (task 1).
+                *self.decode_params.lock().unwrap() = media.decode;
+                self.start_position_ms
+                    .store(media.start_position_ms, Ordering::Release);
+                // Async cover: an external URL lets the app fetch artwork
+                // off-fabric; we never request the bytes over control (task 2).
+                *self.cover_url.lock().unwrap() = cover_url;
                 let mut replies = Vec::new();
                 {
                     let cache = self.assets.lock().unwrap();
@@ -200,6 +251,11 @@ impl<C: GroupClock> AudioRendererEngine<C> {
                 }
                 Vec::new()
             }
+            AudioControlMessage::AssetStreamAnnounce { .. } => {
+                // Bytes arrive on the data plane; see `accept_asset_stream`. The
+                // control-plane announce carries no payload to act on here.
+                Vec::new()
+            }
             AudioControlMessage::Abort { .. } | AudioControlMessage::Stop { .. } => {
                 self.pending_start_local_ns.store(0, Ordering::Release);
                 Vec::new()
@@ -259,6 +315,11 @@ impl<R: Read + Send> StreamMediaSource<R> {
     pub fn generation(&self) -> u64 {
         self.inner.generation
     }
+
+    /// Media-timeline position (ms) at which this stream's byte 0 begins.
+    pub fn start_position_ms(&self) -> u64 {
+        self.inner.start_position_ms
+    }
 }
 
 impl<R: Read + Send> Read for StreamMediaSource<R> {
@@ -291,6 +352,27 @@ impl<R: Read + Send + 'static> util::stream_io::MediaByteSource for StreamMediaS
     }
 }
 
+/// Map the wire decode parameters onto foundation.audio's stream-open params
+/// (task 1). A `None` container makes the engine fall back to a bounded/blind
+/// probe, so this is always safe to pass through.
+#[cfg(feature = "engine-adapter")]
+fn to_stream_open_params(p: &AudioStreamParameters) -> util::stream_io::StreamOpenParams {
+    util::stream_io::StreamOpenParams {
+        container: p.container.clone(),
+        codec_id: p.codec_id as i32,
+        sample_rate: p.sample_rate as i32,
+        channels: i32::from(p.channels),
+        channel_layout: p.channel_layout,
+        sample_format: p.sample_format,
+        bit_rate: p.bit_rate,
+        bits_per_coded_sample: p.bits_per_coded_sample as i32,
+        block_align: p.block_align as i32,
+        frame_size: p.frame_size as i32,
+        extradata: p.extradata.clone(),
+        probe_bytes: None,
+    }
+}
+
 /// Local sink: protocol engine → PlaybackEngine.
 #[cfg(feature = "engine-adapter")]
 pub struct LocalAudioRenderAdapter<C: GroupClock> {
@@ -319,7 +401,23 @@ impl<C: GroupClock + 'static> LocalAudioRenderAdapter<C> {
                     AudioControlMessage::Pause { .. } => self.engine.pause(),
                     AudioControlMessage::Stop { .. } => self.engine.stop(),
                     AudioControlMessage::Seek { position_ms, .. } => {
-                        let _ = self.engine.seek(position_ms);
+                        // Progressive streams cannot seek locally: the source
+                        // remuxes from the new position on the same stream. Drop
+                        // the buffered pre-seek audio and rebase the reported
+                        // position so UI/lyrics track the content that arrives.
+                        if !self.engine.seek(position_ms) {
+                            let _ = self.engine.rebase_stream_position(position_ms);
+                        }
+                    }
+                    AudioControlMessage::PrepareSynced { .. } => {
+                        // Media may already be attached and parked paused; when
+                        // the barrier arrives after attach, schedule the resume
+                        // here — attach_media_stream will never see it.
+                        if self.engine.state() == PlayerState::Paused {
+                            if let Some(start_at) = self.protocol.take_start_at_local_ns() {
+                                self.schedule_resume_at(start_at);
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -345,14 +443,45 @@ impl<C: GroupClock + 'static> LocalAudioRenderAdapter<C> {
             return Err("media generation mismatch".into());
         }
         let overlay = self.presentation_metadata();
-        let ok = self
-            .engine
-            .play_media_stream(Box::new(source), Some(overlay), true);
+        // Zero-probe: if the announce carried exact params, start FFmpeg with the
+        // known demuxer + bounded probe instead of a 32 MiB blind scan (task 1).
+        // Two ways a stream can start mid-track:
+        // - the stream itself begins at the playhead (remuxed cast handover or a
+        //   seek restart): the header carries that position, nothing to skip,
+        //   only the reported timeline needs rebasing;
+        // - the stream is the raw object from byte 0 and the announce asks to
+        //   start at `start_position_ms`: decode-and-discard up to there.
+        let stream_position_ms = source.start_position_ms();
+        let skip_ms = if stream_position_ms > 0 {
+            0
+        } else {
+            self.protocol.start_position_ms()
+        };
+        let was_playing = self.engine.state() == PlayerState::Playing;
+        let ok = match self.protocol.decode_params() {
+            Some(params) => self.engine.play_media_stream_with_params(
+                Box::new(source),
+                &to_stream_open_params(&params),
+                Some(overlay),
+                true,
+                skip_ms,
+            ),
+            None => self
+                .engine
+                .play_media_stream(Box::new(source), Some(overlay), true, skip_ms),
+        };
         if !ok {
             return Err("failed to start stream decode".into());
         }
+        if stream_position_ms > 0 {
+            let _ = self.engine.rebase_stream_position(stream_position_ms);
+        }
         if let Some(start_at) = self.protocol.take_start_at_local_ns() {
             self.schedule_resume_at(start_at);
+        } else if was_playing && stream_position_ms > 0 {
+            // Seek restart: the previous stream was already playing at the
+            // barrier; the replacement continues immediately.
+            self.engine.resume();
         }
         Ok(())
     }
@@ -387,14 +516,26 @@ impl<C: GroupClock + 'static> LocalAudioRenderAdapter<C> {
         } else {
             current_frame.saturating_mul(1000) / u64::from(sample_rate)
         };
+        let buffered_samples = shared.buffered_samples.load(Ordering::Relaxed);
+        let channels = self
+            .engine
+            .current_metadata()
+            .map(|meta| u64::from(meta.channels.max(1)))
+            .unwrap_or(2);
+        let buffered_ms = if sample_rate == 0 {
+            0
+        } else {
+            buffered_samples / channels * 1000 / u64::from(sample_rate)
+        };
         AudioFeedbackDatagram {
             generation: self.protocol.generation(),
             state: self.engine.state().into(),
             position_ms,
             duration_ms: shared.duration_ms.load(Ordering::Relaxed),
-            buffered_ms: 0,
+            buffered_ms: u32::try_from(buffered_ms).unwrap_or(u32::MAX),
             sample_rate,
-            underruns: 0,
+            underruns: u32::try_from(shared.underruns.load(Ordering::Relaxed))
+                .unwrap_or(u32::MAX),
         }
     }
 
@@ -441,7 +582,9 @@ pub struct SimpleInvokeResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{MediaDeliveryPolicy, MediaDescriptor, TrackMetaWire};
+    use crate::protocol::{
+        AudioStreamParameters, MediaDeliveryPolicy, MediaDescriptor, TrackMetaWire,
+    };
     use crate::time::IdentityGroupClock;
 
     #[test]
@@ -459,12 +602,21 @@ mod tests {
             },
             cover_hash: Some([3u8; 32]),
             lyrics_hash: None,
+            cover_url: None,
             media: MediaDescriptor {
                 container_hint: Some("opus".into()),
                 codec_hint: Some("opus".into()),
                 byte_length: Some(50_000),
                 content_hash: None,
                 delivery: MediaDeliveryPolicy::PerPeerUnicast,
+                decode: Some(AudioStreamParameters {
+                    codec_id: 86_076,
+                    codec_name: Some("opus".into()),
+                    sample_rate: 48_000,
+                    channels: 2,
+                    ..Default::default()
+                }),
+                start_position_ms: 0,
             },
         });
         assert_eq!(renderer.generation(), 7);
@@ -473,10 +625,54 @@ mod tests {
             Some("Title")
         );
         assert_eq!(renderer.current_lyrics().as_deref(), Some("verse"));
+        // Zero-probe params captured for the media-attach fast path (task 1).
+        assert!(renderer.decode_params().unwrap().is_decodable());
         assert!(matches!(
             replies.as_slice(),
             [AudioControlMessage::AssetRequest { hash }] if *hash == [3u8; 32]
         ));
+    }
+
+    #[test]
+    fn external_cover_url_suppresses_asset_request() {
+        let renderer = AudioRendererEngine::new(IdentityGroupClock::new(), "r1");
+        let replies = renderer.handle_control(AudioControlMessage::TrackAnnounce {
+            generation: 2,
+            meta: TrackMetaWire::default(),
+            // Source drops the hash when it ships a URL, so no bytes are pulled.
+            cover_hash: None,
+            lyrics_hash: None,
+            cover_url: Some("https://cdn.example/a.jpg".into()),
+            media: MediaDescriptor {
+                container_hint: None,
+                codec_hint: None,
+                byte_length: None,
+                content_hash: None,
+                delivery: MediaDeliveryPolicy::PerPeerUnicast,
+                decode: None,
+                start_position_ms: 0,
+            },
+        });
+        assert!(replies.is_empty());
+        assert_eq!(
+            renderer.current_cover_url().as_deref(),
+            Some("https://cdn.example/a.jpg")
+        );
+    }
+
+    #[test]
+    fn accepts_asset_bytes_from_a_data_plane_stream() {
+        use crate::transport::write_asset_stream_object;
+        let renderer = AudioRendererEngine::new(IdentityGroupClock::new(), "r1");
+        let bytes = vec![9u8; 4096];
+        let hash = crate::assets::hash_bytes(&bytes);
+        let mut framed = Vec::new();
+        write_asset_stream_object(&mut framed, hash, "image/jpeg", &bytes).unwrap();
+        let got = renderer
+            .accept_asset_stream(std::io::Cursor::new(framed))
+            .unwrap();
+        assert_eq!(got, hash);
+        assert_eq!(renderer.current_cover(), Some(bytes));
     }
 
     #[test]
@@ -487,12 +683,15 @@ mod tests {
             meta: TrackMetaWire::default(),
             cover_hash: None,
             lyrics_hash: None,
+            cover_url: None,
             media: MediaDescriptor {
                 container_hint: None,
                 codec_hint: None,
                 byte_length: None,
                 content_hash: None,
                 delivery: MediaDeliveryPolicy::PerPeerUnicast,
+                decode: None,
+                start_position_ms: 0,
             },
         });
         let replies = renderer.handle_control(AudioControlMessage::PrepareSynced {

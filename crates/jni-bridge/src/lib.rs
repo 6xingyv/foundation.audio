@@ -6,6 +6,7 @@
 mod analysis;
 mod bindings;
 mod clock;
+mod fabric_bindings;
 mod metadata_bindings;
 mod metadata_wire;
 mod state;

@@ -1,5 +1,5 @@
 use super::{PlaybackEngine, TAG, TrackSession, orchestration};
-use renderer::{AudioOutput, Renderer};
+use renderer::{AudioOutput, Renderer, RendererShared};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -55,7 +55,8 @@ impl PlaybackEngine {
         };
         let paused = state == PlayerState::Paused;
 
-        if self.start_playback_at_locked_with_output(item, position_ms, true, paused, false) {
+        if self.start_playback_at_locked_with_output(item, position_ms, true, paused, false, 0, None)
+        {
             log_i!(
                 TAG,
                 "reopened default output at {} ms (paused={})",
@@ -83,6 +84,7 @@ impl PlaybackEngine {
         self: &Self,
         session: Arc<TrackSession>,
         renderer: Arc<Mutex<Renderer>>,
+        renderer_shared: Arc<RendererShared>,
         sample_rate: u32,
         channels: u16,
     ) {
@@ -96,10 +98,11 @@ impl PlaybackEngine {
                     break;
                 }
 
-                let (current_f, is_paused, lead_is_empty) = {
-                    let r = renderer.lock().unwrap();
-                    (r.current_frame(), r.is_paused(), r.lead_is_empty())
-                };
+                // Read the renderer's live state lock-free — never contend the
+                // renderer mutex with the realtime audio callback.
+                let current_f = renderer_shared.current_frame();
+                let is_paused = renderer_shared.is_paused();
+                let lead_is_empty = renderer_shared.lead_is_empty();
 
                 engine
                     .shared_state
@@ -109,6 +112,14 @@ impl PlaybackEngine {
                     .shared_state
                     .is_paused
                     .store(is_paused as u32, Ordering::Relaxed);
+                engine
+                    .shared_state
+                    .buffered_samples
+                    .store(renderer_shared.lead_occupied_samples(), Ordering::Relaxed);
+                engine
+                    .shared_state
+                    .underruns
+                    .store(renderer_shared.underruns(), Ordering::Relaxed);
 
                 if is_paused {
                     thread::sleep(Duration::from_millis(100));
@@ -123,6 +134,7 @@ impl PlaybackEngine {
                         if engine.trigger_crossfade(
                             &session,
                             &renderer,
+                            &renderer_shared,
                             sample_rate,
                             channels,
                             cross_start_frame,
@@ -154,10 +166,12 @@ impl PlaybackEngine {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn trigger_crossfade(
         &self,
         session: &Arc<TrackSession>,
         renderer: &Arc<Mutex<Renderer>>,
+        renderer_shared: &Arc<RendererShared>,
         sample_rate: u32,
         channels: u16,
         cross_start_frame: u64,
@@ -167,6 +181,7 @@ impl PlaybackEngine {
             self,
             session,
             renderer,
+            renderer_shared,
             sample_rate,
             channels,
             cross_start_frame,

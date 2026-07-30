@@ -30,17 +30,22 @@ mod source;
 mod time;
 mod transport;
 
+#[cfg(feature = "sdk-bridge")]
+pub mod sdk_bridge;
+#[cfg(feature = "client")]
+pub mod client;
+
 pub use assets::{
     AssetAssembler, AssetBlob, AssetCache, asset_transfer_messages, hash_bytes,
     prepare_announce_assets,
 };
 pub use delivery::{
-    DeliveryPlan, DeliveryPlanInput, MediaStreamHeader, plan_delivery,
+    AssetStreamHeader, DeliveryPlan, DeliveryPlanInput, MediaStreamHeader, plan_delivery,
 };
 pub use protocol::{
     ASSET_CHUNK_BYTES, AudioControlMessage, AudioFabricRole, AudioFeedbackDatagram,
-    AudioPlaybackState, ContentHash, MAX_INLINE_ASSET_BYTES, MAX_INLINE_LYRICS_CHARS,
-    MediaDeliveryPolicy, MediaDescriptor, TrackMetaWire,
+    AudioPlaybackState, AudioStreamParameters, ContentHash, MAX_INLINE_ASSET_BYTES,
+    MAX_INLINE_LYRICS_CHARS, MediaDeliveryPolicy, MediaDescriptor, TrackMetaWire,
 };
 pub use renderer::{AudioRendererEngine, StreamMediaSource};
 pub use source::{
@@ -51,8 +56,8 @@ pub use time::{
     ProcessMonotonicClock, TimeMapError,
 };
 pub use transport::{
-    ControlTransport, FeedbackTransport, MediaStreamBody, MediaStreamTransport,
-    write_media_object,
+    AssetStreamTransport, ControlTransport, FeedbackTransport, MediaStreamBody,
+    MediaStreamTransport, read_asset_stream_object, write_asset_stream_object, write_media_object,
 };
 
 #[cfg(feature = "engine-adapter")]
@@ -63,6 +68,8 @@ pub const AUDIO_RENDER_ABILITY: &str = "com.mocharealm.foundation.audio.render";
 pub const AUDIO_RENDER_MAJOR_VERSION: u16 = 1;
 pub const CONTROL_PORT: &str = "control";
 pub const MEDIA_STREAM: &str = "media";
+/// Named broker stream carrying one framed cover/lyrics asset object.
+pub const ASSET_STREAM: &str = "asset";
 pub const FEEDBACK_PORT: &str = "feedback";
 
 /// Clock requirement for the ability contract (`max_uncertainty_ns`).

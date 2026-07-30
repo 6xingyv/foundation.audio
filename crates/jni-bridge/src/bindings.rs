@@ -83,14 +83,16 @@ pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_playMedi
         return to_jboolean(false);
     };
 
-    // Strip MediaStreamHeader (generation:u64, flags:u32, byte_length:u64).
-    let mut header = [0u8; 20];
+    // Strip MediaStreamHeader
+    // (generation:u64, flags:u32, byte_length:u64, start_position_ms:u64).
+    const HEADER_LEN: usize = 28;
+    let mut header = [0u8; HEADER_LEN];
     let mut filled = 0usize;
-    while filled < 20 {
+    while filled < HEADER_LEN {
         #[cfg(windows)]
-        let count = (20 - filled) as u32;
+        let count = (HEADER_LEN - filled) as u32;
         #[cfg(not(windows))]
-        let count = (20 - filled) as libc::size_t;
+        let count = (HEADER_LEN - filled) as libc::size_t;
         let n = unsafe {
             libc::read(
                 owned,
@@ -107,6 +109,7 @@ pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_playMedi
         filled += n as usize;
     }
     let byte_length = u64::from_be_bytes(header[12..20].try_into().unwrap_or([0; 8]));
+    let stream_position_ms = u64::from_be_bytes(header[20..28].try_into().unwrap_or([0; 8]));
     let source: Box<dyn util::stream_io::MediaByteSource> = if byte_length > 0 {
         Box::new(OwnedFdByteSource::with_byte_length(owned, byte_length))
     } else {
@@ -192,11 +195,14 @@ pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_playMedi
         || overlay.lyrics.is_some()
         || overlay.cover_art.is_some()
         || overlay.duration_ms > 0;
-    to_jboolean(engine().play_media_stream(
-        source,
-        has_overlay.then_some(overlay),
-        start_paused != 0,
-    ))
+    // The source remuxes from its own playhead, so the stream content already
+    // begins at `stream_position_ms` — nothing to skip, only the reported
+    // timeline needs rebasing to that position.
+    let ok = engine().play_media_stream(source, has_overlay.then_some(overlay), start_paused != 0, 0);
+    if ok && stream_position_ms > 0 {
+        let _ = engine().rebase_stream_position(stream_position_ms);
+    }
+    to_jboolean(ok)
 }
 
 #[unsafe(no_mangle)]
@@ -332,6 +338,22 @@ pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_setEbuR1
     engine().set_replay_gain_enabled(enabled != 0);
 }
 
+/// Configure decode-side silence removal. Takes effect on the next track/seek.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_setSilenceRemoval(
+    _env: JNIEnv,
+    _class: JClass,
+    enabled: jboolean,
+    threshold_dbfs: jfloat,
+    min_silence_ms: jint,
+) {
+    engine().set_silence_removal(
+        enabled != 0,
+        threshold_dbfs,
+        min_silence_ms.max(0) as u32,
+    );
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_setReplayGainEnabled(
     _env: JNIEnv,
@@ -375,4 +397,152 @@ pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_setPlayM
         }
         Err(()) => to_jboolean(false),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Source-side cast streams
+//
+// Casting used to be a verbatim byte copy of the file, which always restarted
+// the track on the renderer. These entry points hand the file to a remuxer that
+// starts at the source's own playhead and can be repositioned while it runs.
+// ---------------------------------------------------------------------------
+
+/// Live casts keyed by the handle returned to Java.
+static CAST_STREAMS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<i64, std::sync::Arc<CastHandle>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+static NEXT_CAST_HANDLE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+
+struct CastHandle {
+    control: std::sync::Arc<source::CastControl>,
+    /// Taken by whichever of await/close gets there first; joining twice is a
+    /// no-op so both entry points stay safe to call.
+    thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl CastHandle {
+    fn join(&self) {
+        let thread = self
+            .thread
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(thread) = thread {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn cast_handle(handle: jlong) -> Option<std::sync::Arc<CastHandle>> {
+    CAST_STREAMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&handle)
+        .cloned()
+}
+
+/// Open a cast stream from `source_fd` into `sink_fd`, positioned at
+/// `start_position_ms`. Returns a handle, or 0 on failure. Both descriptors are
+/// duplicated; the caller keeps ownership of the originals.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_castStreamOpen(
+    _env: JNIEnv,
+    _class: JClass,
+    source_fd: jint,
+    sink_fd: jint,
+    start_position_ms: jlong,
+) -> jlong {
+    use util::fd_io::duplicate_fd;
+
+    if source_fd < 0 || sink_fd < 0 {
+        return 0;
+    }
+    let Ok(sink) = duplicate_fd(sink_fd) else {
+        return 0;
+    };
+    let mut stream =
+        match source::CastStream::open(source_fd, sink, start_position_ms.max(0) as u64) {
+            Ok(stream) => stream,
+            Err(error) => {
+                util::log_i!(ENGINE_TAG, "castStreamOpen failed: {}", error);
+                return 0;
+            }
+        };
+    let control = stream.control();
+    let handle = NEXT_CAST_HANDLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let thread = std::thread::Builder::new()
+        .name("fabric-cast-remux".into())
+        .spawn(move || {
+            if let Err(error) = stream.pump() {
+                util::log_i!(ENGINE_TAG, "cast stream ended: {}", error);
+            }
+        })
+        .ok();
+    let Some(thread) = thread else {
+        return 0;
+    };
+    CAST_STREAMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            handle,
+            std::sync::Arc::new(CastHandle {
+                control,
+                thread: std::sync::Mutex::new(Some(thread)),
+            }),
+        );
+    handle
+}
+
+/// Block until the cast finishes: end of track, cancellation, or the renderer
+/// closing its end. Mirrors the blocking copy this replaced, so the caller can
+/// keep the descriptors alive for exactly as long as they are needed.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_castStreamAwait(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) {
+    let Some(cast) = cast_handle(handle) else {
+        return;
+    };
+    cast.join();
+}
+
+/// Reposition a running cast. The renderer keeps decoding the same stream.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_castStreamSeek(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    position_ms: jlong,
+) -> jboolean {
+    match cast_handle(handle) {
+        Some(cast) => {
+            cast.control.request_seek(position_ms.max(0) as u64);
+            to_jboolean(true)
+        }
+        None => to_jboolean(false),
+    }
+}
+
+/// Stop a cast and release its descriptors.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_castStreamClose(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) {
+    let cast = CAST_STREAMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&handle);
+    let Some(cast) = cast else {
+        return;
+    };
+    cast.control.cancel();
+    // The pump only blocks on writes the renderer is draining, so this joins
+    // promptly once cancellation is observed.
+    cast.join();
 }

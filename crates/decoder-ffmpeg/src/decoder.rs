@@ -244,7 +244,13 @@ pub fn new<P: AsRef<Path>>(path: P, target_sample_rate: u32, target_channels: u1
                                 remaining = &remaining[pushed..];
                                 push_attempts += 1;
                                 if !remaining.is_empty() {
-                                    std::thread::sleep(std::time::Duration::from_millis(5));
+                                    // Ring buffer full: park until the consumer
+                                    // unparks us instead of a fixed 5 ms poll
+                                    // (task 5). The timeout only guards a missed
+                                    // wake; park consumes a pre-park unpark token.
+                                    std::thread::park_timeout(
+                                        std::time::Duration::from_millis(100),
+                                    );
                                 }
                             }
                         }

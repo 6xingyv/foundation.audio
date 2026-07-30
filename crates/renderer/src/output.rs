@@ -12,11 +12,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use types::SharedEngineState;
 
-use super::Renderer;
 use super::level::publish_rms;
+use super::{Renderer, RendererShared};
 
 pub struct AudioOutput {
     renderer: Arc<Mutex<Renderer>>,
+    renderer_shared: Arc<RendererShared>,
     sample_rate: u32,
     channels: u16,
     device_signature: String,
@@ -76,6 +77,11 @@ impl AudioOutputCallback for AndroidOutputCallback {
 impl AudioOutput {
     pub fn renderer(&self) -> Arc<Mutex<Renderer>> {
         self.renderer.clone()
+    }
+
+    /// Lock-free renderer state for the engine watcher threads.
+    pub fn renderer_shared(&self) -> Arc<RendererShared> {
+        self.renderer_shared.clone()
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -178,6 +184,7 @@ impl AudioOutput {
         let format = config.sample_format();
 
         let renderer = Arc::new(Mutex::new(Renderer::new(channels)));
+        let renderer_shared = renderer.lock().unwrap().shared();
         let renderer_clone = renderer.clone();
         let f32_shared_state = shared_state.clone();
         let reconnect_requested = Arc::new(AtomicBool::new(false));
@@ -211,9 +218,12 @@ impl AudioOutput {
                     &stream_config,
                     move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
                         f32_buf.resize(data.len(), 0.0);
-                        f32_buf.fill(0.0);
+                        // process_output already zeroes the buffer; only fall back
+                        // to an explicit clear when the renderer lock is contended.
                         if let Ok(mut rnd) = renderer_clone.lock() {
                             rnd.process_output(&mut f32_buf);
+                        } else {
+                            f32_buf.fill(0.0);
                         }
                         publish_rms(&shared_state, &f32_buf, sample_rate, channels);
                         for (i, sample) in f32_buf.iter().enumerate() {
@@ -237,6 +247,7 @@ impl AudioOutput {
 
         Ok(Self {
             renderer,
+            renderer_shared,
             sample_rate,
             channels,
             device_signature,
@@ -252,6 +263,7 @@ impl AudioOutput {
     ) -> Result<Self, anyhow::Error> {
         let channels = 2u16;
         let renderer = Arc::new(Mutex::new(Renderer::new(channels)));
+        let renderer_shared = renderer.lock().unwrap().shared();
         let reconnect_requested = Arc::new(AtomicBool::new(false));
         let callback = AndroidOutputCallback {
             renderer: renderer.clone(),
@@ -281,6 +293,7 @@ impl AudioOutput {
 
         Ok(Self {
             renderer,
+            renderer_shared,
             sample_rate,
             channels,
             device_signature: "android-default-oboe".to_string(),

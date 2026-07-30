@@ -11,6 +11,18 @@ use ffmpeg_next::ffi::{
 };
 use ffmpeg_next::format::context::Input;
 
+// Apple's `off_t` is already 64-bit, so the base `pread`/`lseek` are the 64-bit
+// syscalls; Linux/Android/Windows expose them under the `*64` names. Alias per
+// target so the fd path builds on the desktop host too (behavior is identical).
+#[cfg(all(not(windows), not(target_vendor = "apple")))]
+use libc::pread64 as os_pread;
+#[cfg(all(not(windows), target_vendor = "apple"))]
+use libc::pread as os_pread;
+#[cfg(target_vendor = "apple")]
+use libc::lseek as os_lseek;
+#[cfg(not(target_vendor = "apple"))]
+use libc::lseek64 as os_lseek;
+
 #[repr(C)]
 struct FdIOContext {
     fd: i32,
@@ -34,7 +46,7 @@ fn errno_or_eio() -> i32 {
 unsafe fn read_at(fd: i32, buf: *mut std::ffi::c_void, len: usize, offset: i64) -> isize {
     // SAFETY: callers pass the valid buffer and descriptor received by the
     // FFmpeg AVIO callback.
-    unsafe { libc::pread64(fd, buf, len, offset) }
+    unsafe { os_pread(fd, buf, len, offset) }
 }
 
 #[cfg(windows)]
@@ -42,7 +54,7 @@ unsafe fn read_at(fd: i32, buf: *mut std::ffi::c_void, len: usize, offset: i64) 
     // Windows' CRT has no pread equivalent. The fd-backed API is only used by
     // Android today, but keep the native implementation buildable on Windows
     // by using the CRT's 64-bit seek/read pair.
-    if unsafe { libc::lseek64(fd, offset, libc::SEEK_SET) } < 0 {
+    if unsafe { os_lseek(fd, offset, libc::SEEK_SET) } < 0 {
         return -1;
     }
     unsafe { libc::read(fd, buf, len as libc::c_uint) as isize }
@@ -170,7 +182,7 @@ impl FdFormatHandle {
         ffmpeg_next::init()?;
         let fd = duplicate_fd(fd).map_err(|_| ffmpeg_next::Error::Bug)?;
         unsafe {
-            let cur = libc::lseek64(fd, 0, libc::SEEK_CUR).max(0);
+            let cur = os_lseek(fd, 0, libc::SEEK_CUR).max(0);
             let mut stat: libc::stat = std::mem::zeroed();
             let size = if libc::fstat(fd, &mut stat) == 0 {
                 stat.st_size

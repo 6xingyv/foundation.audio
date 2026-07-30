@@ -14,7 +14,7 @@ use renderer::AudioOutput;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use types::{
     MAX_CROSSFADE_DURATION_MS, PlayMode, PlaybackSettings, PlayerState, SharedEngineState,
-    TrackMetadata,
+    SilenceSettings, TrackMetadata,
 };
 use util::fd_io::{close_fd, duplicate_fd};
 
@@ -101,6 +101,20 @@ impl PlaybackEngine {
 
     pub fn set_replay_gain_enabled(&self, enabled: bool) {
         self.settings.write().unwrap().replay_gain_enabled = enabled;
+    }
+
+    /// Configure decode-side silence removal. Off by default; takes effect on
+    /// the next track/seek (the current decoder keeps its existing filter).
+    pub fn set_silence_removal(&self, enabled: bool, threshold_dbfs: f32, min_silence_ms: u32) {
+        self.settings.write().unwrap().silence = SilenceSettings {
+            enabled,
+            threshold_dbfs,
+            min_silence_ms,
+        };
+    }
+
+    pub fn silence_settings(&self) -> SilenceSettings {
+        self.settings.read().unwrap().silence
     }
 
     /// Set the calculated gain carried by a queued item. The value is consumed
