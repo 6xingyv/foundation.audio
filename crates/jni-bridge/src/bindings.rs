@@ -419,6 +419,9 @@ struct CastHandle {
     /// Taken by whichever of await/close gets there first; joining twice is a
     /// no-op so both entry points stay safe to call.
     thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Set by the pump thread when the cast failed before establishing a viable media flow,
+    /// so `castStreamAwait` can report the failure to the caller.
+    failed: std::sync::atomic::AtomicBool,
 }
 
 impl CastHandle {
@@ -471,43 +474,54 @@ pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_castStre
         };
     let control = stream.control();
     let handle = NEXT_CAST_HANDLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let cast = std::sync::Arc::new(CastHandle {
+        control,
+        thread: std::sync::Mutex::new(None),
+        failed: std::sync::atomic::AtomicBool::new(false),
+    });
+    let pump_cast = std::sync::Arc::clone(&cast);
     let thread = std::thread::Builder::new()
         .name("fabric-cast-remux".into())
         .spawn(move || {
             if let Err(error) = stream.pump() {
-                util::log_i!(ENGINE_TAG, "cast stream ended: {}", error);
+                util::log_i!(ENGINE_TAG, "cast stream failed: {}", error);
+                pump_cast
+                    .failed
+                    .store(true, std::sync::atomic::Ordering::Release);
             }
         })
         .ok();
     let Some(thread) = thread else {
         return 0;
     };
+    *cast
+        .thread
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(thread);
     CAST_STREAMS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(
-            handle,
-            std::sync::Arc::new(CastHandle {
-                control,
-                thread: std::sync::Mutex::new(Some(thread)),
-            }),
-        );
+        .insert(handle, cast);
     handle
 }
 
 /// Block until the cast finishes: end of track, cancellation, or the renderer
 /// closing its end. Mirrors the blocking copy this replaced, so the caller can
 /// keep the descriptors alive for exactly as long as they are needed.
+///
+/// Returns `false` when the cast failed before establishing a viable media flow
+/// (dead sink or unreadable input), `true` for a clean end or an already-closed handle.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_mocharealm_foundation_audio_AudioEngine_castStreamAwait(
     _env: JNIEnv,
     _class: JClass,
     handle: jlong,
-) {
+) -> jboolean {
     let Some(cast) = cast_handle(handle) else {
-        return;
+        return to_jboolean(true);
     };
     cast.join();
+    to_jboolean(!cast.failed.load(std::sync::atomic::Ordering::Acquire))
 }
 
 /// Reposition a running cast. The renderer keeps decoding the same stream.

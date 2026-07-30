@@ -8,18 +8,16 @@
 //!   SessionClock bridge). Local resume uses process monotonic time only.
 
 use crate::assets::{AssetAssembler, AssetBlob, AssetCache};
-use crate::protocol::{
-    AudioControlMessage, AudioStreamParameters, ContentHash, TrackMetaWire,
-};
 #[cfg(feature = "engine-adapter")]
 use crate::protocol::AudioFeedbackDatagram;
+use crate::protocol::{AudioControlMessage, AudioStreamParameters, ContentHash, TrackMetaWire};
 use crate::time::{GroupClock, GroupInstantNs, LocalInstantNs, ProcessMonotonicClock};
 use crate::transport::{MediaStreamBody, read_asset_stream_object};
 #[cfg(feature = "engine-adapter")]
 use serde::{Deserialize, Serialize};
 use std::io::Read;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(feature = "engine-adapter")]
 use crate::protocol::AudioPlaybackState;
@@ -46,6 +44,10 @@ pub struct AudioRendererEngine<C: GroupClock> {
     lyrics: Mutex<Option<String>>,
     /// Zero-probe decode parameters from the latest `TrackAnnounce` (task 1).
     decode_params: Mutex<Option<AudioStreamParameters>>,
+    /// Container hint is useful even when the source cannot provide the full
+    /// codec parameter set. It still lets FFmpeg skip format guessing and bound
+    /// stream analysis instead of falling back to the 32 MiB blind probe.
+    container_hint: Mutex<Option<String>>,
     /// Playhead handover position from the latest `TrackAnnounce`.
     start_position_ms: AtomicU64,
     participant_id: String,
@@ -65,6 +67,7 @@ impl<C: GroupClock> AudioRendererEngine<C> {
             cover_url: Mutex::new(None),
             lyrics: Mutex::new(None),
             decode_params: Mutex::new(None),
+            container_hint: Mutex::new(None),
             start_position_ms: AtomicU64::new(0),
             participant_id: participant_id.into(),
         }
@@ -121,11 +124,13 @@ impl<C: GroupClock> AudioRendererEngine<C> {
     }
 
     pub fn current_lyrics(&self) -> Option<String> {
-        self.lyrics
-            .lock()
-            .unwrap()
-            .clone()
-            .or_else(|| self.track_meta.lock().unwrap().as_ref().and_then(|m| m.lyrics.clone()))
+        self.lyrics.lock().unwrap().clone().or_else(|| {
+            self.track_meta
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.lyrics.clone())
+        })
     }
 
     /// Handle one control message. Returns optional outbound replies.
@@ -140,12 +145,17 @@ impl<C: GroupClock> AudioRendererEngine<C> {
                 media,
             } => {
                 self.generation.store(generation, Ordering::Release);
+                // A new generation must not inherit the preceding track's
+                // artwork while its own asset is still in flight.
+                *self.cover.lock().unwrap() = None;
+                *self.lyrics.lock().unwrap() = None;
                 if let Some(lyrics) = meta.lyrics.clone() {
                     *self.lyrics.lock().unwrap() = Some(lyrics);
                 }
                 *self.track_meta.lock().unwrap() = Some(meta);
                 // Zero-probe: remember exact decode params so media attach can
                 // configure FFmpeg without a 32 MiB blind probe (task 1).
+                *self.container_hint.lock().unwrap() = media.container_hint.clone();
                 *self.decode_params.lock().unwrap() = media.decode;
                 self.start_position_ms
                     .store(media.start_position_ms, Ordering::Release);
@@ -434,10 +444,7 @@ impl<C: GroupClock + 'static> LocalAudioRenderAdapter<C> {
 
     /// Attach progressive media stream, apply metadata overlay, pause, and
     /// schedule resume at the barrier local time when present.
-    pub fn attach_media_stream<R: Read + Send + 'static>(
-        &self,
-        reader: R,
-    ) -> Result<(), String> {
+    pub fn attach_media_stream<R: Read + Send + 'static>(&self, reader: R) -> Result<(), String> {
         let source = StreamMediaSource::open(reader).map_err(|e| e.to_string())?;
         if source.generation() != 0 && source.generation() != self.protocol.generation() {
             return Err("media generation mismatch".into());
@@ -458,10 +465,25 @@ impl<C: GroupClock + 'static> LocalAudioRenderAdapter<C> {
             self.protocol.start_position_ms()
         };
         let was_playing = self.engine.state() == PlayerState::Playing;
-        let ok = match self.protocol.decode_params() {
+        let open_params = self
+            .protocol
+            .decode_params()
+            .map(|params| to_stream_open_params(&params))
+            .or_else(|| {
+                self.protocol
+                    .container_hint
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .map(|container| util::stream_io::StreamOpenParams {
+                        container: Some(container),
+                        ..Default::default()
+                    })
+            });
+        let ok = match open_params {
             Some(params) => self.engine.play_media_stream_with_params(
                 Box::new(source),
-                &to_stream_open_params(&params),
+                &params,
                 Some(overlay),
                 true,
                 skip_ms,
@@ -534,17 +556,22 @@ impl<C: GroupClock + 'static> LocalAudioRenderAdapter<C> {
             duration_ms: shared.duration_ms.load(Ordering::Relaxed),
             buffered_ms: u32::try_from(buffered_ms).unwrap_or(u32::MAX),
             sample_rate,
-            underruns: u32::try_from(shared.underruns.load(Ordering::Relaxed))
-                .unwrap_or(u32::MAX),
+            underruns: u32::try_from(shared.underruns.load(Ordering::Relaxed)).unwrap_or(u32::MAX),
         }
     }
 
     fn schedule_resume_at(&self, start_at_local_ns: u64) {
         // Use the same ProcessMonotonicClock origin as PrepareSynced mapping.
+        // A mapped instant from a mismatched clock domain could land arbitrarily
+        // far in the future; starting slightly unsynced beats never starting,
+        // so cap the wait instead of trusting the value blindly.
+        const MAX_RESUME_WAIT_NS: u64 = 10_000_000_000;
         let engine = Arc::clone(&self.engine);
         let mono = self.protocol.mono().clone();
         thread::spawn(move || {
-            mono.sleep_until_ns(start_at_local_ns);
+            let now = mono.now_ns();
+            let target = start_at_local_ns.min(now.saturating_add(MAX_RESUME_WAIT_NS));
+            mono.sleep_until_ns(target);
             engine.resume();
         });
     }

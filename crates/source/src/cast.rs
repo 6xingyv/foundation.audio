@@ -265,6 +265,11 @@ impl CastStream {
 
                 let read = av_read_frame(self.input.as_mut_ptr(), packet);
                 if read < 0 {
+                    if written_packets == 0 && !self.control.is_cancelled() {
+                        break Err(format!(
+                            "input ended before any packet was written (code {read})"
+                        ));
+                    }
                     break Ok(());
                 }
                 if (*packet).stream_index != self.audio_stream_index {
@@ -290,13 +295,22 @@ impl CastStream {
                 let written = av_interleaved_write_frame(self.output, packet);
                 av_packet_unref(packet);
                 if written < 0 {
-                    // EPIPE is the normal "renderer hung up" path, not an error.
+                    // Mid-stream EPIPE is the normal "renderer hung up" path;
+                    // a sink that dies before a single packet got through means
+                    // the renderer never received usable media.
                     log_i!(
                         TAG,
                         "write ended after {} packets (code {})",
                         written_packets,
                         written
                     );
+                    const MIN_VIABLE_PACKETS: u64 = 3;
+                    if written_packets < MIN_VIABLE_PACKETS {
+                        break Err(format!(
+                            "sink closed before a viable media flow was established \
+                             ({written_packets} packets, code {written})"
+                        ));
+                    }
                     break Ok(());
                 }
                 written_packets += 1;
