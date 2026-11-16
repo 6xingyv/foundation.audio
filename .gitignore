@@ -1,5 +1,7 @@
 # Rust
 /target/
+/.zig-cache/
+/zig-out/
 **/*.rs.bk
 
 # Android
@@ -19,6 +21,8 @@ Thumbs.db
 
 # ffmpeg
 /ffmpeg-android-build/
+/ffmpeg-android-shared/
+/ffmpeg-windows-shared/
 
 # Any built binaries/libraries
 *.so
@@ -26,3 +30,10 @@ Thumbs.db
 *.dylib
 *.exe
 android/app/src/main/assets/yamnet.tflite
+
+# ML training artifacts (large and reproducible; keep out of Git)
+/mobile_gpu_vocal_suppression/data/targets/
+/mobile_gpu_vocal_suppression/data/targets-v2/
+/mobile_gpu_vocal_suppression/data/targets-v3/
+/mobile_gpu_vocal_suppression/runs/
+**/__pycache__/

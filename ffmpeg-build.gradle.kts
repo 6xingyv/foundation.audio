@@ -21,9 +21,9 @@ import org.gradle.process.ExecOperations
 /**
  * Android native build for foundation.audio.
  *
- * Windows keeps Gradle and Cargo on the host, while FFmpeg is compiled with the
+ * FFmpeg is compiled with the
  * Linux NDK in a WSL-native ext4 workspace. Only the installed FFmpeg archives
- * are copied back to the checkout before cargo-ndk links libjni_bridge.so.
+ * are copied back to the checkout for Zig to link libjni_bridge.so.
  */
 
 val androidApiLevel = 26
@@ -197,17 +197,22 @@ val enabledDecoders = listOf(
 
 val commonConfigureFlags = listOf(
     "--target-os=android",
-    "--enable-static",
-    "--disable-shared",
+    "--disable-static",
+    "--enable-shared",
+    "--disable-gpl",
+    "--disable-nonfree",
+    "--disable-version3",
+    "--disable-autodetect",
+    "--enable-zlib",
     "--disable-doc",
     "--disable-programs",
     "--disable-everything",
-    "--enable-avdevice",
+    "--disable-avdevice",
     "--enable-avformat",
     "--enable-avcodec",
     "--enable-swresample",
-    "--enable-swscale",
-    "--enable-avfilter",
+    "--disable-swscale",
+    "--disable-avfilter",
     "--disable-symver",
     "--extra-ldexeflags=-pie",
     "--disable-v4l2-m2m",
@@ -248,12 +253,12 @@ val ffmpegCommit = providers.exec {
     commandLine("git", "-C", ffmpegSource.absolutePath, "rev-parse", "HEAD")
 }.standardOutput.asText.map { it.trim() }
 
-val ffmpegOutput = layout.projectDirectory.dir("ffmpeg-android-build")
+val ffmpegOutput = layout.projectDirectory.dir("ffmpeg-android-shared")
 val jniOutput = layout.projectDirectory.dir("jniLibs")
 val markerRoot = layout.buildDirectory.dir("wsl-markers")
 val wslSource = "$wslWorkRoot/ffmpeg"
-val wslBuildRoot = "$wslWorkRoot/build"
-val wslInstallRoot = "$wslWorkRoot/install"
+val wslBuildRoot = "$wslWorkRoot/build-shared"
+val wslInstallRoot = "$wslWorkRoot/install-shared"
 val linuxNdk = "${linuxSdkPath()}/ndk/$androidNdkVersion"
 val linuxToolchain = "$linuxNdk/toolchains/llvm/prebuilt/linux-x86_64/bin"
 
@@ -306,17 +311,14 @@ val ffmpegBuildTasks = ffmpegAbis.map { target ->
                 append("\n    ")
                 append(shellQuote("--extra-cflags=$it"))
             }
-            target.extraLdFlags?.let {
-                append("\n    ")
-                append(shellQuote("--extra-ldflags=$it"))
-            }
+            append("\n    ")
+            append(shellQuote("--extra-ldflags=-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 ${target.extraLdFlags ?: ""}"))
         }
         script.set(
             """
             set -e
             build_dir=${shellQuote("$wslBuildRoot/${target.abi}")}
             install_dir=${shellQuote("$wslInstallRoot/${target.abi}")}
-            rm -rf "${'$'}build_dir" "${'$'}install_dir"
             mkdir -p "${'$'}build_dir" "${'$'}install_dir"
             cd "${'$'}build_dir"
             configure_flags=(
@@ -340,8 +342,20 @@ val ffmpegBuildTasks = ffmpegAbis.map { target ->
             ${shellQuote("$wslSource/configure")} "${'$'}{configure_flags[@]}"
             make -j"${'$'}(nproc)"
             make install
-            ${shellQuote("$linuxToolchain/llvm-nm")} "${'$'}install_dir/lib/libavformat.a" |
-                grep -q ff_matroska_demuxer
+            test -f "${'$'}install_dir/lib/libavformat.so"
+            grep -q '^CONFIG_MATROSKA_DEMUXER=yes' ffbuild/config.mak
+            grep -q '^CONFIG_SHARED=yes' ffbuild/config.mak
+            if grep -Eq '^CONFIG_(GPL|NONFREE|VERSION3|STATIC)=yes' ffbuild/config.mak; then
+                echo 'Refusing a GPL/nonfree/version3/static FFmpeg build' >&2
+                exit 1
+            fi
+            mkdir -p "${'$'}install_dir/licenses"
+            cp ${shellQuote("$wslSource/COPYING.LGPLv2.1")} "${'$'}install_dir/licenses/"
+            cp ${shellQuote("$wslSource/LICENSE.md")} "${'$'}install_dir/licenses/"
+            cp ffbuild/config.mak "${'$'}install_dir/licenses/config-${target.abi}.mak"
+            printf '%s\n' "${'$'}{configure_flags[@]}" > "${'$'}install_dir/licenses/configure-${target.abi}.txt"
+            git -C ${shellQuote(wslSource)} rev-parse HEAD > "${'$'}install_dir/licenses/source-commit.txt"
+            git -C ${shellQuote(wslSource)} diff --binary HEAD > "${'$'}install_dir/licenses/changes.diff"
             mkdir -p ${shellQuote(windowsInstall)}
             rsync -a --delete "${'$'}install_dir/" ${shellQuote("$windowsInstall/")}
             """.trimIndent(),
@@ -351,117 +365,6 @@ val ffmpegBuildTasks = ffmpegAbis.map { target ->
 
 val buildFfmpegAndroid = tasks.register("buildFfmpegAndroid") {
     group = "build"
-    description = "Build and install FFmpeg for every supported Android ABI"
+    description = "Build LGPL FFmpeg shared libraries for every supported Android ABI"
     dependsOn(ffmpegBuildTasks)
-}
-
-abstract class CargoNdkTask @Inject constructor(
-    private val execOperations: ExecOperations,
-    private val fileSystem: FileSystemOperations,
-) : DefaultTask() {
-    @get:Internal
-    abstract val crateDirectory: DirectoryProperty
-
-    @get:InputFiles
-    @get:PathSensitive(PathSensitivity.RELATIVE)
-    abstract val crateSources: ConfigurableFileCollection
-
-    @get:InputDirectory
-    @get:PathSensitive(PathSensitivity.RELATIVE)
-    abstract val ffmpegRoot: DirectoryProperty
-
-    @get:Input
-    abstract val abiTargets: MapProperty<String, String>
-
-    @get:Input
-    abstract val apiLevel: Property<Int>
-
-    @get:Internal
-    abstract val ndkDirectory: DirectoryProperty
-
-    @get:OutputDirectory
-    abstract val outputDirectory: DirectoryProperty
-
-    @TaskAction
-    fun buildRust() {
-        val root = crateDirectory.get().asFile
-        val ndk = ndkDirectory.get().asFile
-        val hostTag = when {
-            System.getProperty("os.name").lowercase().contains("win") -> "windows-x86_64"
-            System.getProperty("os.name").lowercase().contains("mac") -> "darwin-x86_64"
-            else -> "linux-x86_64"
-        }
-        val llvmBin = ndk.resolve("toolchains/llvm/prebuilt/$hostTag/bin")
-        require(llvmBin.isDirectory) { "Android LLVM toolchain not found at $llvmBin" }
-
-        listOf("ffmpeg-sys-next", "ffmpeg-next").forEach { dependency ->
-            execOperations.exec {
-                workingDir = root
-                commandLine("cargo", "clean", "-p", dependency)
-            }
-        }
-
-        abiTargets.get().forEach { (abi, rustTarget) ->
-            val ffmpeg = ffmpegRoot.get().dir(abi).asFile
-            require(ffmpeg.isDirectory) { "FFmpeg Android build missing at $ffmpeg" }
-            execOperations.exec {
-                workingDir = root
-                commandLine(
-                    "cargo", "ndk", "-t", rustTarget,
-                    "--platform", apiLevel.get().toString(),
-                    "build", "--release", "--package", "jni-bridge",
-                )
-                environment("FFMPEG_DIR", ffmpeg.absolutePath)
-                environment("LIBCLANG_PATH", llvmBin.absolutePath)
-                environment(
-                    "PATH",
-                    llvmBin.absolutePath + File.pathSeparator +
-                        (System.getenv("PATH") ?: ""),
-                )
-            }
-            val library = root.resolve("target/$rustTarget/release/libjni_bridge.so")
-            require(library.isFile) { "cargo-ndk produced no library at $library" }
-            fileSystem.copy {
-                from(library)
-                into(outputDirectory.get().dir(abi))
-            }
-        }
-    }
-}
-
-val hostNdk = hostSdkPath().resolve("ndk/$androidNdkVersion")
-
-val buildAudioJniAndroid = tasks.register<CargoNdkTask>("buildAudioJniAndroid") {
-    group = "build"
-    description = "Link foundation.audio JNI for every Android ABI"
-    dependsOn(buildFfmpegAndroid)
-    crateDirectory.set(layout.projectDirectory)
-    crateSources.from(fileTree(layout.projectDirectory) {
-        include("Cargo.toml", "Cargo.lock", "crates/**/*.toml", "crates/**/*.rs")
-    })
-    val fabric = rootProject.file("../fabric")
-    if (fabric.isDirectory) {
-        crateSources.from(fileTree(fabric) {
-            include("Cargo.toml", "crates/**/*.toml", "crates/**/*.rs")
-        })
-    }
-    ffmpegRoot.set(ffmpegOutput)
-    abiTargets.set(ffmpegAbis.associate { it.abi to it.rustTarget })
-    apiLevel.set(androidApiLevel)
-    ndkDirectory.set(hostNdk)
-    outputDirectory.set(jniOutput)
-}
-
-tasks.register("buildAndroidNative") {
-    group = "build"
-    description = "Build FFmpeg and foundation.audio JNI for Android"
-    dependsOn(buildAudioJniAndroid)
-}
-
-tasks.named("assemble") {
-    dependsOn(buildAudioJniAndroid)
-}
-
-tasks.named<Delete>("clean") {
-    delete(ffmpegOutput, jniOutput)
 }

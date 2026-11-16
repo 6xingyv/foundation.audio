@@ -63,6 +63,41 @@ object AudioEngine {
     /** Configure crossfade duration; valid values are 0..60,000 ms. */
     external fun setCrossfadeDuration(durationMs: Int): Boolean
 
+    /**
+     * When enabled, track-to-track crossfades use vocal-mask + Mid/Side
+     * soundstage automation (outgoing vocals duck while residual retreats;
+     * incoming Mid rises in place and Side approaches from far).
+     */
+    external fun setSoundstageCrossfade(enabled: Boolean)
+
+    /**
+     * Enable/disable karaoke vocal suppression. Enabling prepares then ramps
+     * mask α 0→1; disabling ramps 1→0.
+     */
+    external fun setKaraokeEnabled(enabled: Boolean)
+
+    /** Karaoke α ramp duration in milliseconds (50..10_000). */
+    external fun setKaraokeFadeMs(fadeMs: Int)
+
+    /**
+     * Karaoke status: [state] is 0=Off, 1=Preparing, 2=Active, 3=FadingOut;
+     * [alpha] is the current wet mix in 0..1.
+     */
+    data class KaraokeStatus(val state: Int, val alpha: Float)
+
+    fun getKaraokeStatus(): KaraokeStatus {
+        val buffer = ByteBuffer.allocateDirect(8).order(ByteOrder.LITTLE_ENDIAN)
+        if (!getKaraokeStatusDirect(buffer)) {
+            return KaraokeStatus(0, 0f)
+        }
+        buffer.rewind()
+        val state = buffer.int
+        val alpha = buffer.float
+        return KaraokeStatus(state, alpha)
+    }
+
+    private external fun getKaraokeStatusDirect(buffer: ByteBuffer): Boolean
+
     /** Enable or disable EBU R128 gain normalization. */
     external fun setEbuR128Enabled(enabled: Boolean)
 
@@ -124,6 +159,19 @@ object AudioEngine {
             playbackGeneration = buffer.long,
         )
     }
+
+    private val spectrumBuffer=ThreadLocal.withInitial {ByteBuffer.allocateDirect(16).order(ByteOrder.LITTLE_ENDIAN)}
+    /** Linear three-band energy of samples actually submitted to the output device. */
+    fun readSpectrumPower(output:FloatArray):Boolean {
+        require(output.size>=3)
+        val buffer=requireNotNull(spectrumBuffer.get())
+        buffer.clear()
+        if(!getSpectrumPowerDirect(buffer)){output.fill(0f);return false}
+        buffer.rewind()
+        for(index in 0..2)output[index]=buffer.float
+        return true
+    }
+    private external fun getSpectrumPowerDirect(buffer:ByteBuffer):Boolean
 
     /** Read tags and optional embedded cover art without starting playback. */
     external fun extractMetadataFd(fd: Int, tags: MutableMap<String, String>): ByteArray?
