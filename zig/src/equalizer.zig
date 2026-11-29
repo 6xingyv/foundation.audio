@@ -38,19 +38,23 @@ const Band = struct {
 pub const Equalizer = struct {
     // Zero bypasses all processing. Enabled profiles encode five signed gains as gain + 12.
     settings: u32 = 0,
+    rate: u32 = 0,
     bands: [frequencies.len]Band = @splat(.{}),
     headroom: f32 = 1,
 
     pub fn configure(self: *Equalizer, settings: u32, rate: u32) void {
-        if (self.settings == settings) return;
+        if (self.settings == settings and self.rate == rate) return;
         self.settings = settings;
+        self.rate = rate;
         if (settings == 0) return;
         var boost: f32 = 0;
         for (frequencies, 0..) |frequency, index| {
             const shift: u5 = @intCast(index * 5);
             const gain = @as(f32, @floatFromInt(@min((settings >> shift) & 31, 24))) - 12;
-            self.bands[index] = Band.peaking(frequency, gain, rate);
-            boost += @max(gain, 0);
+            if (frequency < @as(f32, @floatFromInt(rate)) / 2) {
+                self.bands[index] = Band.peaking(frequency, gain, rate);
+                boost += @max(gain, 0);
+            } else self.bands[index] = .{};
         }
         self.headroom = std.math.pow(f32, 10, -boost / 20);
     }

@@ -24,7 +24,9 @@ export fn fa_abi_version() u32 {
     return 1;
 }
 export fn fa_engine_create(headless: bool) ?*Engine {
-    return Engine.create(@import("std").heap.c_allocator, headless) catch null;
+    const allocator = @import("std").heap.c_allocator;
+    // Keep the fixed clock promised to manual-render C ABI clients.
+    return Engine.createWithRate(allocator, headless, if (headless) @import("engine.zig").DefaultRate else 0) catch null;
 }
 export fn fa_engine_destroy(engine: ?*Engine) void {
     if (engine) |e| e.destroy();

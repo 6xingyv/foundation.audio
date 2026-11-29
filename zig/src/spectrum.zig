@@ -9,10 +9,11 @@ pub const OutputSpectrum = struct {
         at: std.atomic.Value(u32) = .init(0),
         values: [3]std.atomic.Value(u32) = .{ .init(0), .init(0), .init(0) },
     };
-    const rate: f32 = 48000;
-    const dc = @exp(-2.0 * std.math.pi * 30.0 / rate);
-    const bass = 1.0 - @exp(-2.0 * std.math.pi * 300.0 / rate);
-    const treble = 1.0 - @exp(-2.0 * std.math.pi * 3500.0 / rate);
+    const default_rate = 48000;
+    rate: u32 = default_rate,
+    dc: f32 = @exp(-2.0 * std.math.pi * 30.0 / 48000.0),
+    bass: f32 = 1.0 - @exp(-2.0 * std.math.pi * 300.0 / 48000.0),
+    treble: f32 = 1.0 - @exp(-2.0 * std.math.pi * 3500.0 / 48000.0),
     history: [128]Slot = @splat(.{}),
     reset_version: std.atomic.Value(u32) = .init(0),
     clock_ms: u32 = 0,
@@ -25,6 +26,15 @@ pub const OutputSpectrum = struct {
     version: std.atomic.Value(u32) = .init(0),
     power: [3]std.atomic.Value(u32) = .{ .init(0), .init(0), .init(0) },
 
+    pub fn configureRate(self: *OutputSpectrum, rate: u32) void {
+        if (rate == self.rate) return;
+        self.rate = rate;
+        const hz: f32 = @floatFromInt(rate);
+        self.dc = @exp(-2.0 * std.math.pi * 30.0 / hz);
+        self.bass = 1.0 - @exp(-2.0 * std.math.pi * 300.0 / hz);
+        self.treble = 1.0 - @exp(-2.0 * std.math.pi * 3500.0 / hz);
+        self.reset();
+    }
     pub fn reset(self: *OutputSpectrum) void {
         self.previous = .{ 0, 0 };
         self.dc_state = .{ 0, 0 };
@@ -39,18 +49,18 @@ pub const OutputSpectrum = struct {
         // Separate channel energies preserve opposite-phase stereo. No PCM is modified.
         for ([_]f32{ left, right }, 0..) |sample, channel| {
             const input = if (std.math.isFinite(sample)) sample else 0;
-            const high = dc * (self.dc_state[channel] + input - self.previous[channel]);
+            const high = self.dc * (self.dc_state[channel] + input - self.previous[channel]);
             self.previous[channel] = input;
             self.dc_state[channel] = high;
-            self.bass_state[channel] += bass * (high - self.bass_state[channel]);
-            self.treble_state[channel] += treble * (high - self.treble_state[channel]);
+            self.bass_state[channel] += self.bass * (high - self.bass_state[channel]);
+            self.treble_state[channel] += self.treble * (high - self.treble_state[channel]);
             const bands = [_]f32{ self.bass_state[channel], self.treble_state[channel] - self.bass_state[channel], high - self.treble_state[channel] };
             for (bands, 0..) |value, band| self.sum[band] += @as(f64, value) * value;
         }
         self.frames += 1;
-        if (self.frames == 960) {
+        if (self.frames >= @max(1, self.rate / 50)) {
             var result: [3]f32 = undefined;
-            for (0..3) |band| result[band] = @floatCast(self.sum[band] / 1920.0);
+            for (0..3) |band| result[band] = @floatCast(self.sum[band] / @as(f64, @floatFromInt(self.frames * 2)));
             self.publish(result);
             self.sum = .{ 0, 0, 0 };
             self.frames = 0;

@@ -5,7 +5,8 @@ const dsp = @import("dsp.zig");
 const queue = @import("queue.zig");
 const Ring = @import("ring.zig").Ring;
 const Frame = struct { left: f32, right: f32, position: u64, duration: u64, generation: u64, index: i32 };
-pub const Rate = 48000;
+pub const DefaultRate = 48000;
+const CrossfadeRate: u32 = 384000;
 pub const State = enum(u32) { stopped, playing, paused, buffering };
 pub const Status = extern struct { position_ms: u64, duration_ms: u64, paused: u32, speed: f32, generation: u64 };
 pub const Request = struct {
@@ -30,6 +31,11 @@ pub const Engine = struct {
     allocator: std.mem.Allocator,
     output: Ring(Frame),
     device: ?*anyopaque = null,
+    device_guard: @import("handles.zig").Lock = .{},
+    rate: u32 = DefaultRate,
+    requested_rate: u32 = 0,
+    render_rate: std.atomic.Value(u32) = .init(DefaultRate),
+    rate_change_after: ?u64 = null,
     thread: ?std.Thread = null,
     request: std.atomic.Value(?*Request) = .init(null),
     api_busy: std.atomic.Value(bool) = .init(false),
@@ -65,7 +71,7 @@ pub const Engine = struct {
     decoded_frames: u64 = 0,
     follow_frames: u64 = 0,
     sequence: u64 = 0,
-    crossfade_ms: u32 = 5000,
+    crossfade_ms: u32 = 0,
     soundstage: bool = false,
     gain_enabled: bool = false,
     album_gain: bool = false,
@@ -84,12 +90,16 @@ pub const Engine = struct {
     previous_metadata: []u8 = &.{},
 
     pub fn create(allocator: std.mem.Allocator, headless: bool) !*Engine {
+        return createWithRate(allocator, headless, 0);
+    }
+    pub fn createWithRate(allocator: std.mem.Allocator, headless: bool, requested_rate: u32) !*Engine {
         const self = try allocator.create(Engine);
         errdefer allocator.destroy(self);
-        self.* = .{ .allocator = allocator, .output = try Ring(Frame).init(allocator, 16384), .queue = queue.Queue.init(allocator) };
+        self.* = .{ .allocator = allocator, .output = try Ring(Frame).init(allocator, 65536), .queue = queue.Queue.init(allocator) };
+        self.requested_rate = requested_rate;
         self.queue.random = .init(c.fa_monotonic_ns());
         errdefer self.output.deinit(allocator);
-        if (!headless) self.device = c.fa_device_open(renderCallback, self, Rate) orelse return error.AudioDeviceUnavailable;
+        if (!headless) self.device = c.fa_device_open(renderCallback, self, DefaultRate) orelse return error.AudioDeviceUnavailable;
         errdefer c.fa_device_close(self.device);
         self.thread = try std.Thread.spawn(.{}, worker, .{self});
         return self;
@@ -128,15 +138,40 @@ pub const Engine = struct {
     pub fn status(self: *const Engine) Status {
         return .{ .position_ms = self.position.load(.acquire), .duration_ms = self.duration.load(.acquire), .paused = @intFromBool(self.paused.load(.acquire)), .speed = 1, .generation = self.generation.load(.acquire) };
     }
-    pub fn presentedSpectrum(self: *const Engine) @import("spectrum.zig").Power {
+    pub fn presentedSpectrum(self: *Engine) @import("spectrum.zig").Power {
         if (self.state.load(.acquire) == 0 or self.paused.load(.acquire)) return .{};
+        self.device_guard.lock();
         const delay_ns = c.fa_device_output_delay_ns(self.device);
+        self.device_guard.unlock();
         if (delay_ns < 0) return self.spectrum.read();
         // Approximate one display frame of readback/render lead. A backend timestamp
         // anchors this to the device queue rather than the decoder's media position.
         const lag_ms: u64 = @intCast(@max(0, @divTrunc(delay_ns, 1000000) - 16));
         const now = c.fa_monotonic_ns() / 1000000;
         return self.spectrum.readAt(@truncate(now -| lag_ms));
+    }
+    // The worker provides PCM at the source clock. The device backend owns any
+    // conversion necessary to drive the selected hardware route.
+    fn configureRate(self: *Engine, rate: u32) !void {
+        if (self.rate == rate) return;
+        if (self.device) |previous| {
+            const replacement = c.fa_device_open(renderCallback, self, rate) orelse return error.AudioDeviceUnavailable;
+            self.device_guard.lock();
+            self.device = replacement;
+            self.device_guard.unlock();
+            c.fa_device_close(previous);
+        }
+        self.rate = rate;
+        self.render_rate.store(rate, .release);
+    }
+    fn drainedForRateChange(self: *Engine) bool {
+        if (self.output.available() != 0) return false;
+        const device = self.device orelse return true;
+        const now = c.fa_monotonic_ns();
+        if (self.rate_change_after == null) {
+            self.rate_change_after = now + c.fa_device_drain_budget_ns(device);
+        }
+        return now >= self.rate_change_after.?;
     }
     fn releaseQueue(self: *Engine) void {
         for (self.queue.entries.items) |entry| switch (entry.item) {
@@ -161,6 +196,7 @@ pub const Engine = struct {
         self.pcm = &.{};
         self.follow_pcm = &.{};
         self.follow_index = null;
+        self.rate_change_after = null;
         self.pcm_offset = 0;
         self.follow_offset = 0;
     }
@@ -175,10 +211,44 @@ pub const Engine = struct {
         self.duration.store(0, .release);
     }
     fn open(self: *Engine, entry: queue.Entry) !decoder.Decoder {
+        const rate = if (self.requested_rate != 0) self.requested_rate else if (self.crossfade_ms != 0) CrossfadeRate else 0;
         return switch (entry.item) {
-            .path => |path| decoder.Decoder.openPath(self.allocator, path, Rate, 2),
-            .fd => |fd| decoder.Decoder.openFd(self.allocator, fd, Rate, 2),
+            .path => |path| decoder.Decoder.openPath(self.allocator, path, rate, 2),
+            .fd => |fd| decoder.Decoder.openFd(self.allocator, fd, rate, 2),
         };
+    }
+    fn setCrossfade(self: *Engine, milliseconds: u32) !void {
+        const previous = self.crossfade_ms;
+        self.crossfade_ms = milliseconds;
+        errdefer self.crossfade_ms = previous;
+        if ((previous == 0) == (milliseconds == 0) or self.requested_rate != 0) return;
+        const index = self.queue.selected orelse return;
+        if (self.current == null or self.finished.load(.acquire)) return;
+        var replacement = try self.open(self.queue.entries.items[index]);
+        var owned = true;
+        defer if (owned) replacement.deinit();
+        if (replacement.rate == self.rate) return;
+
+        c.fa_device_stop(self.device);
+        errdefer if (self.device) |device| {
+            _ = c.fa_device_start(device);
+        };
+        const position_ms = self.position.load(.acquire);
+        if (position_ms != 0) try replacement.seek(position_ms);
+        try self.configureRate(replacement.rate);
+        self.current.?.deinit();
+        self.current = replacement;
+        owned = false;
+        self.discardFollow();
+        self.output.reset();
+        self.pcm = &.{};
+        self.pcm_offset = 0;
+        self.decoded_frames = position_ms * self.rate / 1000;
+        try self.resetSilence();
+        self.refreshGain();
+        if (self.device) |device| {
+            if (c.fa_device_start(device) != 0) return error.AudioDeviceUnavailable;
+        }
     }
     fn entryGain(self: *Engine, entry: queue.Entry, source: *decoder.Decoder) f32 {
         if (!self.gain_enabled) return 1;
@@ -209,13 +279,19 @@ pub const Engine = struct {
     }
     fn install(self: *Engine, next: decoder.Decoder, metadata: []u8, paused: bool, position_ms: u64) !void {
         self.stop();
+        self.configureRate(next.rate) catch |err| {
+            var rejected = next;
+            rejected.deinit();
+            self.allocator.free(metadata);
+            return err;
+        };
         self.allocator.free(self.previous_metadata);
         self.previous_metadata = &.{};
         self.allocator.free(self.metadata);
         self.metadata = metadata;
         self.current_gain = 1;
         self.current = next;
-        self.decoded_frames = position_ms * Rate / 1000;
+        self.decoded_frames = position_ms * self.rate / 1000;
         self.sequence +%= 1;
         self.index.store(-1, .release);
         self.position.store(position_ms, .release);
@@ -239,15 +315,16 @@ pub const Engine = struct {
                 // Release an old blocked network decoder before opening the
                 // replacement. submit() already invalidated its epoch.
                 self.stop();
-                var next = try decoder.Decoder.openStream(self.allocator, @intCast(r.a), &self.stream_epoch, r.epoch, if (r.path.len == 0) null else r.path);
+                var next = try decoder.Decoder.openStream(self.allocator, @intCast(r.a), &self.stream_epoch, r.epoch, if (r.path.len == 0) null else r.path, self.requested_rate);
                 var owned = true;
                 errdefer if (owned) next.deinit();
+                try self.configureRate(next.rate);
                 const header = next.stream_header.?;
                 if (header.start_position_ms > 1_000_000_000_000) return error.InvalidTimeline;
                 if (r.expected_generation != 0 and header.generation != 0 and header.generation != r.expected_generation) return error.StaleGeneration;
                 if (r.duration_ms != 0) next.duration_ms = r.duration_ms;
                 const position_ms = if (header.start_position_ms != 0) header.start_position_ms else r.start_ms;
-                if (header.start_position_ms == 0 and r.start_ms > 0) next.skip_frames = r.start_ms * Rate / 1000;
+                if (header.start_position_ms == 0 and r.start_ms > 0) next.skip_frames = r.start_ms * next.rate / 1000;
                 const meta = if (r.bytes) |bytes| try self.allocator.dupe(u8, bytes) else try @import("metadata.zig").wire(self.allocator, &next);
                 var own_meta = true;
                 errdefer if (own_meta) self.allocator.free(meta);
@@ -259,7 +336,7 @@ pub const Engine = struct {
                 own_meta = false;
                 self.stream_duration = next.duration_ms;
                 self.stream_gain = dsp.gain(r.stream_gain_db orelse 0);
-                self.decoded_frames = position_ms * Rate / 1000;
+                self.decoded_frames = position_ms * self.rate / 1000;
                 self.sequence +%= 1;
                 r.start_ms = position_ms;
                 try self.resetSilence();
@@ -349,7 +426,8 @@ pub const Engine = struct {
                 if (self.follow) |*follow| follow.deinit();
                 self.follow = null;
                 self.follow_index = null;
-                self.decoded_frames = ms * Rate / 1000;
+                self.rate_change_after = null;
+                self.decoded_frames = ms * self.rate / 1000;
                 self.position.store(ms, .release);
                 try self.resetSilence();
                 self.finished.store(false, .release);
@@ -370,7 +448,7 @@ pub const Engine = struct {
                     if (n == 0) break;
                     remaining -= n;
                 }
-                self.decoded_frames = @as(u64, @intCast(r.a)) * Rate / 1000;
+                self.decoded_frames = @as(u64, @intCast(r.a)) * self.rate / 1000;
                 self.position.store(@intCast(r.a), .release);
                 try self.resetSilence();
             },
@@ -382,7 +460,7 @@ pub const Engine = struct {
             },
             .crossfade => {
                 if (r.a < 0 or r.a > 60000) return error.InvalidDuration;
-                self.crossfade_ms = @intCast(r.a);
+                try self.setCrossfade(@intCast(r.a));
             },
             .soundstage => self.soundstage = r.a != 0,
             .gain_enabled => {
@@ -420,12 +498,13 @@ pub const Engine = struct {
         if (self.silence) |*filter| filter.deinit();
         self.silence = null;
         self.silence_base = self.decoded_frames;
-        if (self.silence_enabled) self.silence = try dsp.Silence.init(self.allocator, self.silence_threshold, @as(usize, self.silence_ms) * Rate / 1000, 2);
+        if (self.silence_enabled) self.silence = try dsp.Silence.init(self.allocator, self.silence_threshold, @as(usize, self.silence_ms) * self.rate / 1000, 2);
     }
     fn discardFollow(self: *Engine) void {
         if (self.follow) |*follow| follow.deinit();
         self.follow = null;
         self.follow_index = null;
+        self.rate_change_after = null;
         self.follow_pcm = &.{};
         self.follow_offset = 0;
     }
@@ -449,7 +528,8 @@ pub const Engine = struct {
                 r.done.store(true, .release);
             }
             if (!self.alive) break;
-            if ((self.current == null and self.stream_worker == null) or self.finished.load(.acquire) or self.output.available() >= self.output.data.len - 512) {
+            const capacity = @min(self.output.data.len, @as(usize, self.rate) / 3 + 512);
+            if ((self.current == null and self.stream_worker == null) or self.finished.load(.acquire) or self.output.available() >= capacity - 512) {
                 c.fa_sleep_ms(1);
                 continue;
             }
@@ -490,7 +570,7 @@ pub const Engine = struct {
         const gain = if (self.gain_enabled) self.stream_gain else 1;
         for (0..count) |i| {
             self.decoded_frames = if (self.silence) |*filter| self.silence_base + filter.positions.items[self.pcm_offset / 2] else self.decoded_frames + 1;
-            records[i] = .{ .left = self.pcm[self.pcm_offset] * gain, .right = self.pcm[self.pcm_offset + 1] * gain, .position = self.decoded_frames * 1000 / Rate, .duration = self.stream_duration, .generation = self.sequence, .index = -1 };
+            records[i] = .{ .left = self.pcm[self.pcm_offset] * gain, .right = self.pcm[self.pcm_offset + 1] * gain, .position = self.decoded_frames * 1000 / self.rate, .duration = self.stream_duration, .generation = self.sequence, .index = -1 };
             self.pcm_offset += 2;
         }
         _ = self.output.push(records[0..count]);
@@ -510,20 +590,24 @@ pub const Engine = struct {
                     // This also bounds presentation metadata retained for the
                     // buffered tail of very short tracks.
                     if (self.generation.load(.acquire) != self.sequence) break;
-                    if (self.follow != null) {
-                        self.promote();
-                        continue;
+                    if (self.follow == null) {
+                        const next = (if (self.current.?.input == null) try self.queue.peek(self.mode) else null) orelse {
+                            self.finished.store(true, .release);
+                            break;
+                        };
+                        self.prepareFollow(next, try self.open(self.queue.entries.items[next]));
                     }
-                    const next = (if (self.current.?.input == null) try self.queue.peek(self.mode) else null) orelse {
-                        self.finished.store(true, .release);
-                        break;
-                    };
-                    self.follow = try self.open(self.queue.entries.items[next]);
-                    self.follow_index = next;
-                    self.follow_frames = 0;
-                    self.follow_offset = 0;
-                    self.follow_pcm = &.{};
-                    self.follow_gain = self.entryGain(self.queue.entries.items[next], &self.follow.?);
+                    if (self.follow.?.rate != self.rate) {
+                        if (count != 0 or !self.drainedForRateChange()) {
+                            if (count == 0) c.fa_sleep_ms(1);
+                            break;
+                        }
+                        c.fa_device_stop(self.device);
+                        try self.configureRate(self.follow.?.rate);
+                        if (self.device) |device| {
+                            if (c.fa_device_start(device) != 0) return error.AudioDeviceUnavailable;
+                        }
+                    }
                     self.promote();
                     continue;
                 }
@@ -534,23 +618,18 @@ pub const Engine = struct {
             }
             var left = self.pcm[self.pcm_offset] * self.current_gain;
             var right = self.pcm[self.pcm_offset + 1] * self.current_gain;
-            const end_frame = self.current.?.duration_ms * Rate / 1000;
-            const fade_frames = @min(@as(u64, self.crossfade_ms) * Rate / 1000, end_frame / 2);
+            const end_frame = self.current.?.duration_ms * self.rate / 1000;
+            const fade_frames = @min(@as(u64, self.crossfade_ms) * self.rate / 1000, end_frame / 2);
             if (!self.silence_enabled and fade_frames > 0 and end_frame > 0 and self.decoded_frames >= end_frame - fade_frames) {
                 if (self.follow == null and self.follow_index == null) {
                     if (try self.queue.peek(self.mode)) |next| {
-                        self.follow_index = next;
-                        self.follow = self.open(self.queue.entries.items[next]) catch null;
-                        if (self.follow != null) {
-                            self.follow_index = next;
-                            self.follow_frames = 0;
-                            self.follow_offset = 0;
-                            self.follow_pcm = &.{};
-                            self.follow_gain = self.entryGain(self.queue.entries.items[next], &self.follow.?);
-                        }
+                        if (self.open(self.queue.entries.items[next]) catch null) |following| {
+                            self.prepareFollow(next, following);
+                        } else self.follow_index = next;
                     }
                 }
-                if (self.follow) |*follow| {
+                if (self.follow != null and self.follow.?.rate == self.rate) {
+                    const follow = &self.follow.?;
                     if (self.follow_offset >= self.follow_pcm.len) {
                         self.follow_pcm = try follow.read();
                         self.follow_offset = 0;
@@ -572,10 +651,18 @@ pub const Engine = struct {
             }
             self.decoded_frames = if (self.silence) |*silence| self.silence_base + silence.positions.items[self.pcm_offset / 2] else self.decoded_frames + 1;
             self.pcm_offset += 2;
-            records[count] = .{ .left = left, .right = right, .position = self.decoded_frames * 1000 / Rate, .duration = self.current.?.duration_ms, .generation = self.sequence, .index = if (self.queue.selected) |index| @intCast(index) else -1 };
+            records[count] = .{ .left = left, .right = right, .position = self.decoded_frames * 1000 / self.rate, .duration = self.current.?.duration_ms, .generation = self.sequence, .index = if (self.queue.selected) |index| @intCast(index) else -1 };
             count += 1;
         }
         _ = self.output.push(records[0..count]);
+    }
+    fn prepareFollow(self: *Engine, index: usize, following: decoder.Decoder) void {
+        self.follow = following;
+        self.follow_index = index;
+        self.follow_frames = 0;
+        self.follow_offset = 0;
+        self.follow_pcm = &.{};
+        self.follow_gain = self.entryGain(self.queue.entries.items[index], &self.follow.?);
     }
     fn promote(self: *Engine) void {
         self.current.?.deinit();
@@ -583,6 +670,7 @@ pub const Engine = struct {
         self.follow = null;
         self.queue.commit(self.follow_index.?, self.mode);
         self.follow_index = null;
+        self.rate_change_after = null;
         self.current_gain = self.follow_gain;
         const meta = @import("metadata.zig").wire(self.allocator, &self.current.?) catch null;
         if (meta) |bytes| {
@@ -603,7 +691,9 @@ pub const Engine = struct {
         self.render(samples[0 .. @as(usize, frames) * 2]);
     }
     pub fn render(self: *Engine, samples: []f32) void {
+        const rate = self.render_rate.load(.acquire);
         self.spectrum.clock_ms = @truncate(c.fa_monotonic_ns() / 1000000);
+        self.spectrum.configureRate(rate);
         @memset(samples, 0);
         const deadline = self.resume_at.load(.acquire);
         if (deadline != 0 and c.fa_monotonic_ns() >= deadline) {
@@ -612,7 +702,7 @@ pub const Engine = struct {
         }
         const paused = self.paused.load(.acquire);
         if (paused != self.render_paused) {
-            self.ramp.set(if (paused) 0 else 1, Rate / 10);
+            self.ramp.set(if (paused) 0 else 1, rate / 10);
             self.render_paused = paused;
         }
         const spectrum_active = !paused and self.output.available() > 0;
@@ -621,7 +711,7 @@ pub const Engine = struct {
             self.spectrum_active = spectrum_active;
         }
         const eq = self.equalizer_settings.load(.acquire);
-        self.equalizer.configure(eq, Rate);
+        self.equalizer.configure(eq, rate);
         var energy: f64 = 0;
         var missing = false;
         var i: usize = 0;

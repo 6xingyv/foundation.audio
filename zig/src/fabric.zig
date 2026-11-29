@@ -33,7 +33,7 @@ pub const Feedback = struct {
     position_ms: u64,
     duration_ms: u64,
     buffered_ms: u32,
-    sample_rate: u32 = 48000,
+    sample_rate: u32,
     underruns: u32,
 };
 pub const Renderer = struct {
@@ -71,7 +71,16 @@ pub const Renderer = struct {
     fn feedbackValue(self: *Renderer) Feedback {
         const snapshot = self.engine.status();
         const states = [_][]const u8{ "stopped", "playing", "paused", "buffering" };
-        return .{ .generation = self.generation, .state = states[@min(self.engine.state.load(.acquire), 3)], .position_ms = snapshot.position_ms, .duration_ms = snapshot.duration_ms, .buffered_ms = @intCast(self.engine.output.available() * 1000 / 48000), .underruns = @intCast(@min(self.engine.underruns.load(.acquire), std.math.maxInt(u32))) };
+        const rate = self.engine.render_rate.load(.acquire);
+        return .{
+            .generation = self.generation,
+            .state = states[@min(self.engine.state.load(.acquire), 3)],
+            .position_ms = snapshot.position_ms,
+            .duration_ms = snapshot.duration_ms,
+            .buffered_ms = @intCast(self.engine.output.available() * 1000 / rate),
+            .sample_rate = rate,
+            .underruns = @intCast(@min(self.engine.underruns.load(.acquire), std.math.maxInt(u32))),
+        };
     }
     pub fn feedback(self: *Renderer) ![]u8 {
         self.guard.lock();

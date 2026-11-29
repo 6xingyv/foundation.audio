@@ -11,36 +11,98 @@
 #define MA_NO_NODE_GRAPH
 #define MA_NO_ENGINE
 #define MINIAUDIO_IMPLEMENTATION
-#include "vendor/miniaudio.h""
+#include "vendor/miniaudio.h"
 #include "include/device.h"
 #include <stdlib.h>
 #include <stdio.h>
 #include <sys/stat.h>
-typedef struct { ma_device device; fa_render_fn render; void *user; } fa_device;
+typedef struct {
+    ma_device device;
+    fa_render_fn render;
+    void *user;
+    ma_resampler converter;
+    int converting;
+    float input[2048];
+    ma_uint64 input_count;
+    ma_uint64 input_offset;
+} fa_device;
 static void callback(ma_device *device, void *output, const void *input, ma_uint32 frames) {
     (void)input;
     fa_device *self = (fa_device *)device->pUserData;
-    self->render(self->user, (float *)output, frames);
+    float *pcm = output;
+    if (!self->converting) {
+        self->render(self->user, pcm, frames);
+        return;
+    }
+
+    ma_uint64 remaining = frames;
+    while (remaining > 0) {
+        if (self->input_offset == self->input_count) {
+            ma_uint64 required;
+            if (ma_resampler_get_required_input_frame_count(&self->converter, remaining, &required) != MA_SUCCESS) break;
+            self->input_count = ma_min(required, 1024);
+            self->input_offset = 0;
+            if (self->input_count) self->render(self->user, self->input, (ma_uint32)self->input_count);
+        }
+        ma_uint64 consumed = self->input_count - self->input_offset;
+        ma_uint64 written = remaining;
+        ma_result result = ma_resampler_process_pcm_frames(
+            &self->converter, self->input + self->input_offset * 2, &consumed, pcm, &written);
+        if (result != MA_SUCCESS || (consumed == 0 && written == 0)) break;
+        self->input_offset += consumed;
+        pcm += written * 2;
+        remaining -= written;
+    }
+    memset(pcm, 0, (size_t)remaining * 2 * sizeof(float));
 }
 void *fa_device_open(fa_render_fn render, void *user, uint32_t sample_rate) {
     fa_device *self = calloc(1, sizeof(*self));
     if (!self) return NULL;
-    self->render = render; self->user = user;
+    self->render = render;
+    self->user = user;
     ma_device_config config = ma_device_config_init(ma_device_type_playback);
     config.playback.format = ma_format_f32;
     config.playback.channels = 2;
     config.sampleRate = sample_rate;
     config.dataCallback = callback;
     config.pUserData = self;
-    if (ma_device_init(NULL, &config, &self->device) != MA_SUCCESS) { free(self); return NULL; }
+    if (ma_device_init(NULL, &config, &self->device) != MA_SUCCESS) {
+        // Some routes reject an explicit application rate. Run the hardware at its
+        // default rate and adapt after the engine/DSP, at the output boundary.
+        config.sampleRate = 0;
+        if (ma_device_init(NULL, &config, &self->device) != MA_SUCCESS) {
+            free(self);
+            return NULL;
+        }
+        if (self->device.sampleRate != sample_rate) {
+            ma_resampler_config conversion = ma_resampler_config_init(
+                ma_format_f32, 2, sample_rate, self->device.sampleRate, ma_resample_algorithm_linear);
+            if (ma_resampler_init(&conversion, NULL, &self->converter) != MA_SUCCESS) {
+                ma_device_uninit(&self->device);
+                free(self);
+                return NULL;
+            }
+            self->converting = 1;
+        }
+    }
     return self;
 }
 int fa_device_start(void *device) { return ma_device_start(&((fa_device *)device)->device); }
-void fa_device_stop(void *device) { if (device) ma_device_stop(&((fa_device *)device)->device); }
+void fa_device_stop(void *device) {
+    if (!device) return;
+    fa_device *self = device;
+    ma_device_stop(&self->device);
+    if (self->converting) {
+        ma_resampler_reset(&self->converter);
+        self->input_offset = self->input_count = 0;
+    }
+}
 void fa_device_close(void *device) {
     if (!device) return;
-    ma_device_uninit(&((fa_device *)device)->device);
-    free(device);
+    fa_device *self = device;
+    ma_device_uninit(&self->device);
+    if (self->converting) ma_resampler_uninit(&self->converter, NULL);
+    free(self);
 }
 void fa_sleep_ms(uint32_t milliseconds) { ma_sleep(milliseconds); }
 int64_t fa_device_output_delay_ns(void *opaque) {
@@ -72,6 +134,12 @@ int64_t fa_device_output_delay_ns(void *opaque) {
     (void)opaque;
     return -1;
 #endif
+}
+uint64_t fa_device_drain_budget_ns(void *opaque) {
+    if (!opaque) return 0;
+    int64_t measured = fa_device_output_delay_ns(opaque);
+    // Add one callback interval to cover the last block submitted by render.
+    return measured >= 0 ? (uint64_t)measured + 20000000ULL : 100000000ULL;
 }
 /* Clang supplies ARMv7 LDREXD/STREXD; Zig's current ARM atomic type limit is
  * 32 bits even for CPUs that implement the doubleword instructions. */

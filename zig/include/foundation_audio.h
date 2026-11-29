@@ -16,7 +16,8 @@ typedef struct {
 uint32_t fa_abi_version(void);
 /* A headless engine is driven by fa_engine_render, at 48kHz stereo float32.
  * Serialize manual render with control calls. Device-backed engines render
- * automatically: never call fa_engine_render on them. Destroy only after all
+ * automatically at the source rate: never call fa_engine_render on them.
+ * Destroy only after all
  * application callers have stopped using the engine. */
 fa_engine *fa_engine_create(bool headless);
 void fa_engine_destroy(fa_engine *engine);

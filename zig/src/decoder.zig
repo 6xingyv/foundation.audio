@@ -70,7 +70,7 @@ pub const Decoder = struct {
         io_file.* = .{ .fd = fd, .start = start, .size = @max(0, c.fa_fd_size(fd) - start) };
         var self: Decoder = .{ .allocator = allocator, .positioned = io_file, .rate = rate, .channels = channels };
         errdefer self.deinit();
-        if (rate == 0 or channels == 0 or channels > 32) return error.InvalidOutputFormat;
+        if (channels == 0 or channels > 32) return error.InvalidOutputFormat;
         const buffer: [*c]u8 = @ptrCast(c.av_malloc(32768) orelse return error.OutOfMemory);
         self.io = c.avio_alloc_context(buffer, 32768, 0, io_file, @import("file_io.zig").File.read, null, @import("file_io.zig").File.seek);
         if (self.io == null) {
@@ -86,7 +86,7 @@ pub const Decoder = struct {
     fn openFile(allocator: std.mem.Allocator, file: *c.FILE, rate: u32, channels: u16) !Decoder {
         var self: Decoder = .{ .allocator = allocator, .file = file, .rate = rate, .channels = channels };
         errdefer self.deinit();
-        if (rate == 0 or channels == 0 or channels > 32) return error.InvalidOutputFormat;
+        if (channels == 0 or channels > 32) return error.InvalidOutputFormat;
         const buffer: [*c]u8 = @ptrCast(c.av_malloc(32768) orelse return error.OutOfMemory);
         self.io = c.avio_alloc_context(buffer, 32768, 0, file, readPacket, null, seekPacket);
         if (self.io == null) {
@@ -99,13 +99,13 @@ pub const Decoder = struct {
         try self.initialize(null);
         return self;
     }
-    pub fn openStream(allocator: std.mem.Allocator, original: c_int, epoch: *const std.atomic.Value(u32), expected: u32, hint: ?[:0]const u8) !Decoder {
+    pub fn openStream(allocator: std.mem.Allocator, original: c_int, epoch: *const std.atomic.Value(u32), expected: u32, hint: ?[:0]const u8, rate: u32) !Decoder {
         const input = try allocator.create(@import("stream.zig").Input);
         input.* = .{ .fd = duplicate(original) catch |err| {
             allocator.destroy(input);
             return err;
         }, .epoch = epoch, .expected = expected };
-        var self: Decoder = .{ .allocator = allocator, .input = input, .rate = 48000, .channels = 2 };
+        var self: Decoder = .{ .allocator = allocator, .input = input, .rate = rate, .channels = 2 };
         errdefer self.deinit();
         var header: [28]u8 = undefined;
         try input.exact(&header);
@@ -126,6 +126,7 @@ pub const Decoder = struct {
                 c.avio_context_free(&self.io);
             }
             self.duration_ms = 0;
+            self.rate = rate;
             try self.setupStream(false);
             try self.initialize(null);
         };
@@ -166,6 +167,9 @@ pub const Decoder = struct {
         self.codec = c.avcodec_alloc_context3(codec) orelse return error.OutOfMemory;
         if (c.avcodec_parameters_to_context(self.codec, stream.*.codecpar) < 0) return error.CodecParameters;
         if (c.avcodec_open2(self.codec, codec, null) < 0) return error.CodecOpenFailed;
+        if (self.codec.?.sample_rate <= 0) return error.InvalidOutputFormat;
+        // A zero requested rate keeps decoding at the source clock. SWR still packs/converts PCM.
+        if (self.rate == 0) self.rate = @intCast(self.codec.?.sample_rate);
         if (self.format.?.duration > 0) self.duration_ms = @intCast(@divTrunc(self.format.?.duration, 1000));
         if (self.duration_ms == 0 and stream.*.duration > 0) {
             const value = c.av_rescale_q(stream.*.duration, stream.*.time_base, .{ .num = 1, .den = 1000 });

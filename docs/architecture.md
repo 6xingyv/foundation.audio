@@ -12,3 +12,9 @@ The device backend uses miniaudio. FFmpeg remains a separate dynamically linked 
 Android consumers invoke `buildAndroidNative` and package the shared libraries in `jniLibs/<abi>` plus the assets under `build/generated/audioAssets`. `tools/verify-native.py` checks JNI exports, FFmpeg linkage, ELF alignment and build provenance.
 
 AI and karaoke inference are disabled. The compatibility methods return Off or no analysis data.
+
+With Crossfade off, playback keeps the decoder's sample rate through timing, queue buffering
+and DSP. Tracks at different rates drain before the device backend is reconfigured.
+With Crossfade on, queued tracks are converted to a common 384 kHz mixing clock so tracks
+with different source rates can overlap. The device backend can adapt either clock to the
+hardware route. The manual-render C API maintains its documented 48 kHz clock.

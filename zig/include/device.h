@@ -9,6 +9,7 @@ void fa_device_close(void *device);
 /* Remaining output queue time, measured from the backend presentation timestamp.
  * Query from a worker thread. Returns -1 when no reliable timestamp is available. */
 int64_t fa_device_output_delay_ns(void *device);
+uint64_t fa_device_drain_budget_ns(void *device);
 void fa_sleep_ms(uint32_t milliseconds);
 uint64_t fa_atomic_load64(const uint64_t *value);
 void fa_atomic_store64(uint64_t *value, uint64_t next);
