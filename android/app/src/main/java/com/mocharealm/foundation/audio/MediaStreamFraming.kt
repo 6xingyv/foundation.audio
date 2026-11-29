@@ -4,7 +4,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * Wire framing for the fabric `media` stream, mirrored from the Rust
+ * Wire framing for the fabric `media` stream, shared with the native
  * `MediaStreamHeader` (fabric-audio-adapter). Sources write this prefix before
  * the compressed container bytes; renderers strip it (natively, via
  * [AudioEngine.playMediaStreamFd] / [FabricRenderer.attachMedia]).

@@ -45,6 +45,8 @@ bool fa_engine_next(fa_engine *engine, bool previous);
 /* 0: once, 1: list loop, 2: single loop, 3: shuffle */
 bool fa_engine_mode(fa_engine *engine, uint32_t mode);
 bool fa_engine_crossfade(fa_engine *engine, uint32_t milliseconds, bool soundstage);
+void fa_engine_equalizer(fa_engine *engine, uint32_t settings);
+bool fa_engine_album_replay_gain(fa_engine *engine, bool album);
 bool fa_engine_replay_gain(fa_engine *engine, bool enabled);
 /* NaN explicitly selects unity gain, suppressing embedded ReplayGain tags. */
 bool fa_engine_queue_gain(fa_engine *engine, int32_t index, float db);

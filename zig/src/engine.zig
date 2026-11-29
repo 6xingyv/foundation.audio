@@ -9,7 +9,7 @@ pub const Rate = 48000;
 pub const State = enum(u32) { stopped, playing, paused, buffering };
 pub const Status = extern struct { position_ms: u64, duration_ms: u64, paused: u32, speed: f32, generation: u64 };
 pub const Request = struct {
-    kind: enum { play_path, play_fd, play_stream, rebase, add_path, add_fd, clear, select, move, seek, next, previous, stop, mode, crossfade, soundstage, gain_enabled, gain, silence, metadata, shutdown },
+    kind: enum { play_path, play_fd, play_stream, rebase, add_path, add_fd, clear, select, move, seek, next, previous, stop, mode, crossfade, soundstage, gain_enabled, gain_mode, gain, silence, metadata, shutdown },
     path: [:0]const u8 = "",
     a: i64 = 0,
     b: i64 = 0,
@@ -68,6 +68,7 @@ pub const Engine = struct {
     crossfade_ms: u32 = 5000,
     soundstage: bool = false,
     gain_enabled: bool = false,
+    album_gain: bool = false,
     current_gain: f32 = 1,
     follow_gain: f32 = 1,
     silence_enabled: bool = false,
@@ -75,6 +76,8 @@ pub const Engine = struct {
     silence_ms: u32 = 500,
     silence: ?dsp.Silence = null,
     silence_base: u64 = 0,
+    equalizer_settings: std.atomic.Value(u32) = .init(0),
+    equalizer: @import("equalizer.zig").Equalizer = .{},
     ramp: dsp.Ramp = .{},
     render_paused: bool = false,
     metadata: []u8 = &.{},
@@ -179,8 +182,16 @@ pub const Engine = struct {
     }
     fn entryGain(self: *Engine, entry: queue.Entry, source: *decoder.Decoder) f32 {
         if (!self.gain_enabled) return 1;
-        const db = if (entry.gain_override) entry.gain_db else if (source.tag("replaygain_track_gain")) |value| std.fmt.parseFloat(f32, std.mem.trim(u8, std.mem.trimEnd(u8, value, "dB"), " ")) catch null else null;
+        const db = if (entry.gain_override) entry.gain_db else
+            (if (self.album_gain) replayGainTag(source, "replaygain_album_gain") else null) orelse
+                replayGainTag(source, "replaygain_track_gain");
         return dsp.gain(db orelse 0);
+    }
+
+    fn replayGainTag(source: *decoder.Decoder, key: [:0]const u8) ?f32 {
+        const value = source.tag(key) orelse return null;
+        const db = std.fmt.parseFloat(f32, std.mem.trim(u8, std.mem.trimEnd(u8, value, "dB"), " ")) catch return null;
+        return if (std.math.isFinite(db)) db else null;
     }
     fn start(self: *Engine, index: usize) !void {
         if (index >= self.queue.entries.items.len) return error.InvalidIndex;
@@ -376,6 +387,10 @@ pub const Engine = struct {
             .soundstage => self.soundstage = r.a != 0,
             .gain_enabled => {
                 self.gain_enabled = r.a != 0;
+                self.refreshGain();
+            },
+            .gain_mode => {
+                self.album_gain = r.a != 0;
                 self.refreshGain();
             },
             .gain => {
@@ -605,6 +620,8 @@ pub const Engine = struct {
             self.spectrum.reset();
             self.spectrum_active = spectrum_active;
         }
+        const eq = self.equalizer_settings.load(.acquire);
+        self.equalizer.configure(eq, Rate);
         var energy: f64 = 0;
         var missing = false;
         var i: usize = 0;
@@ -620,9 +637,14 @@ pub const Engine = struct {
             if (frame[0].generation != self.spectrum_generation) {
                 self.spectrum.reset();
                 self.spectrum_generation = frame[0].generation;
+                self.equalizer.reset();
             }
             samples[i] = frame[0].left * volume;
             samples[i + 1] = frame[0].right * volume;
+            if (eq != 0) {
+                samples[i] = self.equalizer.apply(samples[i], 0);
+                samples[i + 1] = self.equalizer.apply(samples[i + 1], 1);
+            }
             energy += samples[i] * samples[i] + samples[i + 1] * samples[i + 1];
             self.position.store(frame[0].position, .release);
             self.duration.store(frame[0].duration, .release);

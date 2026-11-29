@@ -1,8 +1,6 @@
-# Rust
-/target/
+# Zig
 /.zig-cache/
 /zig-out/
-**/*.rs.bk
 
 # Android
 /android/.gradle/

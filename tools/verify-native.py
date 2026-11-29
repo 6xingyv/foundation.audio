@@ -15,9 +15,8 @@ host = "windows-x86_64" if __import__("os").name == "nt" else "linux-x86_64"
 readelf = Path(args.ndk) / "toolchains/llvm/prebuilt" / host / "bin/llvm-readelf"
 if host.startswith("windows"):
     readelf = readelf.with_suffix(".exe")
-expected = set()
-for path in (root / "crates/jni-bridge/src").glob("*.rs"):
-    expected.update(re.findall(r"Java_com_mocharealm_foundation_audio_\w+", path.read_text(encoding="utf-8")))
+expected = set((root / "tools/jni-abi.txt").read_text(encoding="utf-8").splitlines())
+assert expected, "Missing JNI ABI contract"
 
 def inspect(*arguments):
     return subprocess.check_output([str(readelf), *map(str, arguments)], text=True)
@@ -52,5 +51,5 @@ for abi in ("arm64-v8a", "armeabi-v7a", "x86_64"):
 output = root / "build/native-verification.json"
 output.parent.mkdir(parents=True, exist_ok=True)
 output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-print(f"Verified {len(expected)} original JNI exports, dynamic FFmpeg, LGPL build flags and 16KiB ELF alignment on all 3 ABIs.")
+print(f"Verified {len(expected)} required JNI exports, dynamic FFmpeg, LGPL build flags and 16KiB ELF alignment on all 3 ABIs.")
 print(output)

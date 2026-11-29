@@ -1,8 +1,8 @@
 # foundation.audio
 
-Zig 音频引擎迁移分支，使用 **Zig 0.17.0**。解码和重采样直接调用独立动态链接的
+Zig 音频引擎，使用 **Zig 0.17.0**。解码和重采样直接调用独立动态链接的
 FFmpeg；播放队列、DSP、响度分析、投送与 JNI 桥接由 Zig 实现。
-原 Rust 文件保留作迁移参考，默认构建不再使用它们。AI 功能暂时关闭。
+AI 功能暂时关闭。
 
 ## 签出
 
@@ -67,10 +67,13 @@ python tools/verify-native.py --ndk C:/Environments/Android/SDK/ndk/29.0.1420686
 version3 组件，拒绝静态回退。动态链接不能替代其余分发义务，详见
 [FFmpeg 分发说明](zig/FFMPEG-NOTICE.txt)。
 
-## 迁移边界
+## 项目结构
 
-JNI 导出与数据格式保留，Rust 源码级 API 不再兼容。配套 clef 分支
-`rewrite/zig-audio` 的 `compileAudioZig` 调用本仓库构建，并打包全部动态库和许可证。
-旧 `compileRustAndroid` 任务名仅作为兼容别名；推荐模块自己的 Rust 构建保持独立。
-该分支尚未经 Android 真机和多设备投送验收。实现对应关系、测试范围及待验收项见
-[迁移说明](zig/MIGRATION.txt)。
+- `zig/src/`：音频引擎、FFmpeg 接入、JNI 和投送。
+- `zig/include/`：桌面 C ABI。
+- `android/app/src/main/java/`：Android Kotlin 绑定。
+- `gradle/`：Android 原生库构建和 FFmpeg 分发。
+- `third_party/ffmpeg/`：FFmpeg 子模块。
+- `tools/`：工具链安装、构建、JNI ABI 和产物检查。
+
+JNI 方法及数据格式保持兼容。引擎模块及 ABI 说明见 [架构文档](docs/architecture.md)。

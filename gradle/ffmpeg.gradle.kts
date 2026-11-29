@@ -151,7 +151,6 @@ data class FfmpegAbi(
     val arch: String,
     val cpu: String,
     val compilerPrefix: String,
-    val rustTarget: String,
     val extraCFlags: String? = null,
     val extraLdFlags: String? = null,
 )
@@ -162,14 +161,12 @@ val ffmpegAbis = listOf(
         arch = "aarch64",
         cpu = "armv8-a",
         compilerPrefix = "aarch64-linux-android",
-        rustTarget = "aarch64-linux-android",
     ),
     FfmpegAbi(
         abi = "armeabi-v7a",
         arch = "arm",
         cpu = "armv7-a",
         compilerPrefix = "armv7a-linux-androideabi",
-        rustTarget = "armv7-linux-androideabi",
         extraCFlags = "-march=armv7-a -mfloat-abi=softfp",
         extraLdFlags = "-Wl,--fix-cortex-a8",
     ),
@@ -178,7 +175,6 @@ val ffmpegAbis = listOf(
         arch = "x86_64",
         cpu = "x86-64",
         compilerPrefix = "x86_64-linux-android",
-        rustTarget = "x86_64-linux-android",
     ),
 )
 

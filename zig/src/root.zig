@@ -96,6 +96,13 @@ export fn fa_engine_crossfade(engine: *Engine, ms: u32, soundstage: bool) bool {
     var spatial: Request = .{ .kind = .soundstage, .a = @intFromBool(soundstage) };
     return engine.submit(&spatial);
 }
+export fn fa_engine_equalizer(engine: *Engine, settings: u32) void {
+    engine.equalizer_settings.store(settings, .release);
+}
+export fn fa_engine_album_replay_gain(engine: *Engine, album: bool) bool {
+    var r: Request = .{ .kind = .gain_mode, .a = @intFromBool(album) };
+    return engine.submit(&r);
+}
 export fn fa_engine_replay_gain(engine: *Engine, enabled: bool) bool {
     var r: Request = .{ .kind = .gain_enabled, .a = @intFromBool(enabled) };
     return engine.submit(&r);

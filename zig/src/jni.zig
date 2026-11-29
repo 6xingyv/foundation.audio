@@ -257,6 +257,13 @@ fn setCrossfadeDuration(_: Env, _: j.jobject, ms: j.jint) callconv(.c) j.jboolea
     var r: Request = .{ .kind = .crossfade, .a = ms };
     return submit(&r);
 }
+fn setEqualizer(_: Env, _: j.jobject, settings: j.jint) callconv(.c) void {
+    if (engine()) |e| e.equalizer_settings.store(@bitCast(settings), .release);
+}
+fn setAlbumReplayGain(_: Env, _: j.jobject, album: j.jboolean) callconv(.c) void {
+    var r: Request = .{ .kind = .gain_mode, .a = album };
+    _ = submit(&r);
+}
 fn setEbuR128Enabled(_: Env, _: j.jobject, value: j.jboolean) callconv(.c) void {
     var r: Request = .{ .kind = .gain_enabled, .a = value };
     _ = submit(&r);
@@ -491,7 +498,7 @@ fn decodeMusicAnalysisPcm(_: Env, _: j.jobject, _: j.jint) callconv(.c) j.jobjec
 }
 comptime {
     const prefix = "Java_com_mocharealm_foundation_audio_AudioEngine_";
-    for (.{ "init", "play", "playFd", "pause", "resume", "stop", "addToQueue", "addToQueueFd", "clearQueue", "setQueueIndex", "getQueueIndex", "moveQueueItem", "seekTo", "skipToNext", "skipToPrevious", "setCrossfadeDuration", "setEbuR128Enabled", "setQueueEbuR128Gain", "setPlayMode", "setSilenceRemoval", "getPlaybackStatusDirect", "getSpectrumPowerDirect", "extractMetadataFdDirect", "releaseMetadataBuffer", "getDiagnosticLog", "calculateEbuR128Album", "setKaraokeEnabled", "setKaraokeFadeMs", "getKaraokeStatusDirect", "decodeMusicAnalysisPcm" }) |name| {
+    for (.{ "init", "play", "playFd", "pause", "resume", "stop", "addToQueue", "addToQueueFd", "clearQueue", "setQueueIndex", "getQueueIndex", "moveQueueItem", "seekTo", "skipToNext", "skipToPrevious", "setCrossfadeDuration", "setEbuR128Enabled", "setAlbumReplayGain", "setEqualizer", "setQueueEbuR128Gain", "setPlayMode", "setSilenceRemoval", "getPlaybackStatusDirect", "getSpectrumPowerDirect", "extractMetadataFdDirect", "releaseMetadataBuffer", "getDiagnosticLog", "calculateEbuR128Album", "setKaraokeEnabled", "setKaraokeFadeMs", "getKaraokeStatusDirect", "decodeMusicAnalysisPcm" }) |name| {
         @export(&@field(@This(), name), .{ .name = prefix ++ name });
     }
     @export(&releaseMetadataBuffer, .{ .name = prefix ++ "releaseMusicAnalysisPcm" });

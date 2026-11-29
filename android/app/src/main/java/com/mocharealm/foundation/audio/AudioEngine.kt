@@ -63,6 +63,10 @@ object AudioEngine {
     /** Configure crossfade duration; valid values are 0..60,000 ms. */
     external fun setCrossfadeDuration(durationMs: Int): Boolean
 
+    external fun setEqualizer(settings: Int)
+
+    external fun setAlbumReplayGain(album: Boolean)
+
     /**
      * When enabled, track-to-track crossfades use vocal-mask + Mid/Side
      * soundstage automation (outgoing vocals duck while residual retreats;
@@ -176,7 +180,7 @@ object AudioEngine {
     /** Read tags and optional embedded cover art without starting playback. */
     external fun extractMetadataFd(fd: Int, tags: MutableMap<String, String>): ByteArray?
 
-    /** Decode one Rust-owned direct metadata buffer within its valid lifetime. */
+    /** Decode one native direct metadata buffer within its valid lifetime. */
     fun <T> withExtractedMetadataFd(
         fd: Int,
         block: (tags: Map<String, String>, cover: ByteBuffer?) -> T,
