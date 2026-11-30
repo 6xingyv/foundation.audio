@@ -28,6 +28,26 @@ bool fa_engine_play(fa_engine *engine, const char *utf8_path);
  * Windows CRT descriptors address whole files starting at byte zero. */
 bool fa_engine_play_fd(fa_engine *engine, int fd);
 bool fa_engine_play_stream(fa_engine *engine, int fd, bool paused);
+typedef struct {
+    void *context;
+    /* Positive byte count, 0 at EOF, or a negative value for errors. */
+    int (*read_at)(void *, int64_t offset, uint8_t *buffer, int count);
+    /* Length in bytes, or -1 when unknown. */
+    int64_t (*get_size)(void *);
+    /* Thread-safe and nonblocking. Must wake outstanding read_at/get_size calls. */
+    void (*cancel)(void *);
+    /* Called once after all reads have returned. */
+    void (*close)(void *);
+} fa_source;
+/* Starts asynchronous probing and decoding. All callbacks are required. The
+ * engine copies the table and owns its context on success. To seek, replace
+ * the source. For sequential input use a stream at the desired position or
+ * request a decode skip via seek_ms. start_ms is the absolute playback position. */
+bool fa_engine_play_source(fa_engine *, const fa_source *, bool seekable,
+                           uint64_t start_ms, uint64_t seek_ms, uint64_t duration_ms, bool paused);
+/* 0 stopped, 1 playing, 2 paused, 3 buffering. */
+uint32_t fa_engine_state(fa_engine *);
+bool fa_engine_source_failed(fa_engine *);
 void fa_engine_pause(fa_engine *engine, bool paused);
 bool fa_engine_stop(fa_engine *engine);
 bool fa_engine_seek(fa_engine *engine, int64_t milliseconds);

@@ -206,6 +206,109 @@ fn playFd(_: Env, _: j.jobject, fd: j.jint) callconv(.c) j.jboolean {
     var r: Request = .{ .kind = .play_fd, .a = fd };
     return submit(&r);
 }
+const JavaSource = struct {
+    vm: [*c]j.JavaVM,
+    object: j.jobject,
+    read_id: j.jmethodID,
+    size_id: j.jmethodID,
+    cancel_id: j.jmethodID,
+    close_id: j.jmethodID,
+
+    const ThreadEnv = struct {
+        env: Env,
+        attached: bool,
+    };
+    fn attach(self: *JavaSource) ?ThreadEnv {
+        var output: ?*anyopaque = null;
+        switch (self.vm.*.*.GetEnv.?(self.vm, &output, j.JNI_VERSION_1_6)) {
+            j.JNI_OK => return .{ .env = @ptrCast(@alignCast(output)), .attached = false },
+            j.JNI_EDETACHED => {
+                if (self.vm.*.*.AttachCurrentThread.?(self.vm, @ptrCast(&output), null) != j.JNI_OK) return null;
+                return .{ .env = @ptrCast(@alignCast(output)), .attached = true };
+            },
+            else => return null,
+        }
+    }
+    fn detach(self: *JavaSource, thread: ThreadEnv) void {
+        if (thread.attached) _ = self.vm.*.*.DetachCurrentThread.?(self.vm);
+    }
+    fn clearException(env: Env) bool {
+        if (env.*.*.ExceptionCheck.?(env) == 0) return false;
+        env.*.*.ExceptionClear.?(env);
+        return true;
+    }
+    fn read(context: ?*anyopaque, offset: i64, bytes: [*]u8, count: c_int) callconv(.c) c_int {
+        const self: *JavaSource = @ptrCast(@alignCast(context.?));
+        const thread = self.attach() orelse return -1;
+        defer self.detach(thread);
+        const env = thread.env;
+        const buffer = env.*.*.NewDirectByteBuffer.?(env, bytes, count);
+        if (clearException(env) or buffer == null) return -1;
+        defer env.*.*.DeleteLocalRef.?(env, buffer);
+        const values = [_]j.jvalue{ .{ .j = offset }, .{ .l = buffer } };
+        const n = env.*.*.CallIntMethodA.?(env, self.object, self.read_id, &values);
+        return if (clearException(env)) -1 else n;
+    }
+    fn size(context: ?*anyopaque) callconv(.c) i64 {
+        const self: *JavaSource = @ptrCast(@alignCast(context.?));
+        const thread = self.attach() orelse return -1;
+        defer self.detach(thread);
+        const n = thread.env.*.*.CallLongMethodA.?(thread.env, self.object, self.size_id, null);
+        return if (clearException(thread.env)) -1 else n;
+    }
+    fn cancel(context: ?*anyopaque) callconv(.c) void {
+        const self: *JavaSource = @ptrCast(@alignCast(context.?));
+        const thread = self.attach() orelse return;
+        defer self.detach(thread);
+        thread.env.*.*.CallVoidMethodA.?(thread.env, self.object, self.cancel_id, null);
+        _ = clearException(thread.env);
+    }
+    fn close(context: ?*anyopaque) callconv(.c) void {
+        const self: *JavaSource = @ptrCast(@alignCast(context.?));
+        defer allocator.destroy(self);
+        const thread = self.attach() orelse return;
+        defer self.detach(thread);
+        const env = thread.env;
+        env.*.*.CallVoidMethodA.?(env, self.object, self.close_id, null);
+        _ = clearException(env);
+        env.*.*.DeleteGlobalRef.?(env, self.object);
+    }
+};
+fn playSource(env: Env, _: j.jobject, object: j.jobject, seekable: j.jboolean, start_ms: j.jlong, seek_ms: j.jlong, duration_ms: j.jlong, paused: j.jboolean) callconv(.c) j.jboolean {
+    if (object == null or start_ms < 0 or seek_ms < 0 or duration_ms < 0) return 0;
+    const class = env.*.*.GetObjectClass.?(env, object);
+    defer env.*.*.DeleteLocalRef.?(env, class);
+    const read_id = env.*.*.GetMethodID.?(env, class, "readAt", "(JLjava/nio/ByteBuffer;)I") orelse return 0;
+    const size_id = env.*.*.GetMethodID.?(env, class, "getSize", "()J") orelse return 0;
+    const cancel_id = env.*.*.GetMethodID.?(env, class, "cancel", "()V") orelse return 0;
+    const close_id = env.*.*.GetMethodID.?(env, class, "close", "()V") orelse return 0;
+    var vm: [*c]j.JavaVM = null;
+    if (env.*.*.GetJavaVM.?(env, &vm) != j.JNI_OK) return 0;
+    const context = allocator.create(JavaSource) catch return 0;
+    const reference = env.*.*.NewGlobalRef.?(env, object) orelse {
+        allocator.destroy(context);
+        return 0;
+    };
+    context.* = .{ .vm = vm, .object = reference, .read_id = read_id, .size_id = size_id, .cancel_id = cancel_id, .close_id = close_id };
+    var r: Request = .{
+        .kind = .play_source,
+        .source = .{ .context = context, .read_at = JavaSource.read, .get_size = JavaSource.size, .cancel = JavaSource.cancel, .close = JavaSource.close },
+        .a = seekable,
+        .b = paused,
+        .start_ms = @intCast(start_ms),
+        .seek_ms = @intCast(seek_ms),
+        .duration_ms = @intCast(duration_ms),
+    };
+    const accepted = submit(&r);
+    if (accepted == 0) {
+        env.*.*.DeleteGlobalRef.?(env, reference);
+        allocator.destroy(context);
+    }
+    return accepted;
+}
+fn sourceFailed(_: Env, _: j.jobject) callconv(.c) j.jboolean {
+    return if (engine()) |e| @intFromBool(e.source_failed.load(.acquire)) else 0;
+}
 fn pause(_: Env, _: j.jobject) callconv(.c) void {
     if (engine()) |e| e.setPaused(true);
 }
@@ -511,6 +614,8 @@ comptime {
     @export(&extractMetadataFd, .{ .name = prefix ++ "extractMetadataFd" });
     @export(&setSoundstageCrossfade, .{ .name = prefix ++ "setSoundstageCrossfade" });
     @export(&getPlaybackStatus, .{ .name = prefix ++ "getPlaybackStatus" });
+    @export(&playSource, .{ .name = prefix ++ "playSource" });
+    @export(&sourceFailed, .{ .name = prefix ++ "sourceFailed" });
     for (.{ "castStreamOpen", "castStreamAwait", "castStreamSeek", "castStreamClose", "playMediaStreamFd" }) |name| @export(&@field(@This(), name), .{ .name = prefix ++ name });
     for (.{ "nativeCreate", "nativeHandleControl", "nativeAttachMediaFd", "nativeAcceptAssetFd", "nativeFeedbackJson", "nativePresentationJson", "nativeCoverBytes", "nativeDestroy" }) |name| @export(&@field(@This(), name), .{ .name = "Java_com_mocharealm_foundation_audio_FabricRenderer_" ++ name });
 }

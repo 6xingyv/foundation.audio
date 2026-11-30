@@ -27,6 +27,24 @@ object AudioEngine {
      */
     external fun playFd(fd: Int): Boolean
 
+    external fun playSource(
+        source: Source,
+        seekable: Boolean,
+        startMs: Long,
+        seekMs: Long,
+        durationMs: Long,
+        paused: Boolean,
+    ): Boolean
+
+    external fun sourceFailed(): Boolean
+
+    interface Source {
+        fun readAt(offset: Long, buffer: ByteBuffer): Int
+        fun getSize(): Long
+        fun cancel()
+        fun close()
+    }
+
     external fun pause()
     external fun resume()
 

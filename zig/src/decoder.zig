@@ -42,6 +42,7 @@ pub const Decoder = struct {
     io: ?*c.AVIOContext = null,
     file: ?*c.FILE = null,
     positioned: ?*@import("file_io.zig").File = null,
+    source_input: ?*@import("audio_source.zig").Input = null,
     input: ?*@import("stream.zig").Input = null,
     stream_header: ?@import("transport.zig").MediaHeader = null,
     stream_index: c_int = -1,
@@ -96,6 +97,26 @@ pub const Decoder = struct {
         self.format = c.avformat_alloc_context() orelse return error.OutOfMemory;
         self.format.?.pb = self.io;
         self.format.?.flags |= c.AVFMT_FLAG_CUSTOM_IO;
+        try self.initialize(null);
+        return self;
+    }
+    pub fn openSource(allocator: std.mem.Allocator, source: @import("audio_source.zig").Source, seekable: bool, rate: u32) !Decoder {
+        const Input = @import("audio_source.zig").Input;
+        const input = try allocator.create(Input);
+        input.* = .{ .source = source };
+        var self: Decoder = .{ .allocator = allocator, .source_input = input, .rate = rate, .channels = 2 };
+        errdefer self.deinit();
+        const buffer: [*c]u8 = @ptrCast(c.av_malloc(32768) orelse return error.OutOfMemory);
+        self.io = c.avio_alloc_context(buffer, 32768, 0, input, Input.read, null, if (seekable) Input.seek else null);
+        if (self.io == null) {
+            c.av_free(buffer);
+            return error.OutOfMemory;
+        }
+        self.format = c.avformat_alloc_context() orelse return error.OutOfMemory;
+        self.format.?.pb = self.io;
+        self.format.?.flags |= c.AVFMT_FLAG_CUSTOM_IO;
+        self.format.?.probesize = 1024 * 1024;
+        self.format.?.max_analyze_duration = 1000000;
         try self.initialize(null);
         return self;
     }
@@ -203,6 +224,7 @@ pub const Decoder = struct {
             close(input.fd);
             self.allocator.destroy(input);
         }
+        if (self.source_input) |input| self.allocator.destroy(input);
         self.samples.deinit(self.allocator);
         self.* = undefined;
     }
@@ -278,6 +300,7 @@ pub const Decoder = struct {
                 const result = c.av_read_frame(self.format, self.packet);
                 if (result < 0) {
                     if (result != c.AVERROR_EOF) return error.ReadFailed;
+                    if (self.source_input != null and self.io.?.@"error" < 0 and self.io.?.@"error" != c.AVERROR_EOF) return error.ReadFailed;
                     self.eof = true;
                     break;
                 }
@@ -319,6 +342,11 @@ pub const Decoder = struct {
         var value = c.av_dict_get(self.format.?.metadata, key.ptr, null, 0);
         if (value == null) value = c.av_dict_get(self.format.?.streams[@intCast(self.stream_index)].*.metadata, key.ptr, null, 0);
         return if (value != null) std.mem.span(value.*.value) else null;
+    }
+    pub fn replayGain(self: *const Decoder, key: [:0]const u8) ?f32 {
+        const value = self.tag(key) orelse return null;
+        const db = std.fmt.parseFloat(f32, std.mem.trim(u8, std.mem.trimEnd(u8, value, "dB"), " ")) catch return null;
+        return if (std.math.isFinite(db)) db else null;
     }
     pub fn cover(self: *const Decoder) ?[]const u8 {
         for (self.format.?.streams[0..self.format.?.nb_streams]) |stream| {

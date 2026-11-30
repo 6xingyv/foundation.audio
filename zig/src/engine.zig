@@ -10,7 +10,7 @@ const CrossfadeRate: u32 = 384000;
 pub const State = enum(u32) { stopped, playing, paused, buffering };
 pub const Status = extern struct { position_ms: u64, duration_ms: u64, paused: u32, speed: f32, generation: u64 };
 pub const Request = struct {
-    kind: enum { play_path, play_fd, play_stream, rebase, add_path, add_fd, clear, select, move, seek, next, previous, stop, mode, crossfade, soundstage, gain_enabled, gain_mode, gain, silence, metadata, shutdown },
+    kind: enum { play_path, play_fd, play_stream, play_source, rebase, add_path, add_fd, clear, select, move, seek, next, previous, stop, mode, crossfade, soundstage, gain_enabled, gain_mode, gain, silence, metadata, shutdown },
     path: [:0]const u8 = "",
     a: i64 = 0,
     b: i64 = 0,
@@ -22,6 +22,8 @@ pub const Request = struct {
     duration_ms: u64 = 0,
     start_ms: u64 = 0,
     stream_gain_db: ?f32 = null,
+    source: ?@import("audio_source.zig").Source = null,
+    seek_ms: u64 = 0,
     done: std.atomic.Value(bool) = .init(false),
 };
 
@@ -55,12 +57,14 @@ pub const Engine = struct {
     spectrum_generation: u64 = 0,
     spectrum_active: bool = false,
     last_error: std.atomic.Value(u32) = .init(0),
+    source_failed: std.atomic.Value(bool) = .init(false),
     queue: queue.Queue,
     mode: queue.Mode = .once,
     current: ?decoder.Decoder = null,
     stream_worker: ?*@import("stream_decoder.zig").Worker = null,
     stream_duration: u64 = 0,
     stream_gain: f32 = 1,
+    stream_ready: bool = false,
     stream_buffer: [1024]f32 = undefined,
     follow: ?decoder.Decoder = null,
     follow_index: ?usize = null,
@@ -119,7 +123,7 @@ pub const Engine = struct {
     }
     pub fn submit(self: *Engine, request: *Request) bool {
         request.epoch = switch (request.kind) {
-            .play_path, .play_fd, .play_stream, .stop, .shutdown, .select, .next, .previous => self.stream_epoch.fetchAdd(1, .acq_rel) +% 1,
+            .play_path, .play_fd, .play_stream, .play_source, .stop, .shutdown, .select, .next, .previous => self.stream_epoch.fetchAdd(1, .acq_rel) +% 1,
             else => self.stream_epoch.load(.acquire),
         };
         while (self.api_busy.cmpxchgWeak(false, true, .acquire, .monotonic) != null) c.fa_sleep_ms(1);
@@ -204,6 +208,7 @@ pub const Engine = struct {
         self.resume_at.store(0, .release);
         c.fa_device_stop(self.device);
         self.closeDecoders();
+        self.source_failed.store(false, .release);
         self.output.reset();
         self.finished.store(true, .release);
         self.state.store(@backingInt(State.stopped), .release);
@@ -252,16 +257,9 @@ pub const Engine = struct {
     }
     fn entryGain(self: *Engine, entry: queue.Entry, source: *decoder.Decoder) f32 {
         if (!self.gain_enabled) return 1;
-        const db = if (entry.gain_override) entry.gain_db else
-            (if (self.album_gain) replayGainTag(source, "replaygain_album_gain") else null) orelse
-                replayGainTag(source, "replaygain_track_gain");
+        const db = if (entry.gain_override) entry.gain_db else (if (self.album_gain) source.replayGain("replaygain_album_gain") else null) orelse
+            source.replayGain("replaygain_track_gain");
         return dsp.gain(db orelse 0);
-    }
-
-    fn replayGainTag(source: *decoder.Decoder, key: [:0]const u8) ?f32 {
-        const value = source.tag(key) orelse return null;
-        const db = std.fmt.parseFloat(f32, std.mem.trim(u8, std.mem.trimEnd(u8, value, "dB"), " ")) catch return null;
-        return if (std.math.isFinite(db)) db else null;
     }
     fn start(self: *Engine, index: usize) !void {
         if (index >= self.queue.entries.items.len) return error.InvalidIndex;
@@ -310,6 +308,28 @@ pub const Engine = struct {
     }
     fn handle(self: *Engine, r: *Request) !void {
         switch (r.kind) {
+            .play_source => {
+                if (r.start_ms > 1_000_000_000_000 or r.duration_ms > 1_000_000_000_000 or r.seek_ms > 1_000_000_000_000) return error.InvalidTimeline;
+                self.stop();
+                self.clearQueue();
+                const rate = if (self.requested_rate != 0) self.requested_rate else if (self.crossfade_ms != 0) CrossfadeRate else 0;
+                self.stream_worker = try @import("stream_decoder.zig").Worker.open(self.allocator, r.source.?, r.a != 0, rate, r.seek_ms);
+                self.allocator.free(self.metadata);
+                self.metadata = &.{};
+                self.stream_gain = 1;
+                self.stream_ready = false;
+                self.stream_duration = r.duration_ms;
+                self.sequence +%= 1;
+                self.position.store(r.start_ms, .release);
+                self.duration.store(r.duration_ms, .release);
+                self.generation.store(self.sequence, .release);
+                self.index.store(-1, .release);
+                self.paused.store(r.b != 0, .release);
+                self.render_paused = r.b != 0;
+                self.ramp = .{ .value = if (r.b != 0) 0 else 1, .target = if (r.b != 0) 0 else 1 };
+                self.finished.store(false, .release);
+                self.state.store(@backingInt(if (r.b != 0) State.paused else State.buffering), .release);
+            },
             .play_stream => {
                 if (r.start_ms > 1_000_000_000_000 or r.duration_ms > 1_000_000_000_000) return error.InvalidTimeline;
                 // Release an old blocked network decoder before opening the
@@ -330,6 +350,7 @@ pub const Engine = struct {
                 errdefer if (own_meta) self.allocator.free(meta);
                 self.clearQueue();
                 self.stream_worker = try @import("stream_decoder.zig").Worker.create(self.allocator, next);
+                self.stream_ready = true;
                 owned = false;
                 self.allocator.free(self.metadata);
                 self.metadata = meta;
@@ -380,7 +401,9 @@ pub const Engine = struct {
             .clear => {
                 c.fa_device_stop(self.device);
                 defer {
-                    if (self.device) |device| _ = c.fa_device_start(device);
+                    if (self.stream_worker == null or self.stream_ready) {
+                        if (self.device) |device| _ = c.fa_device_start(device);
+                    }
                 }
                 self.discardFollow();
                 self.clearQueue();
@@ -535,10 +558,12 @@ pub const Engine = struct {
             }
             if (self.stream_worker != null) {
                 self.pumpStream() catch |err| {
+                    if (self.stream_worker.?.remote != null) self.source_failed.store(true, .release);
                     self.last_error.store(@intFromError(err), .release);
                     _ = self.stream_epoch.fetchAdd(1, .acq_rel);
                     self.closeDecoders();
                     self.finished.store(true, .release);
+                    self.state.store(@backingInt(State.stopped), .release);
                 };
                 continue;
             }
@@ -551,11 +576,40 @@ pub const Engine = struct {
     }
     fn pumpStream(self: *Engine) !void {
         const stream = self.stream_worker.?;
+        if (!self.stream_ready) {
+            const rate = stream.rate.load(.acquire);
+            if (rate == 0) {
+                if (stream.done.load(.acquire)) return error.StreamDecodeFailed;
+                c.fa_sleep_ms(1);
+                return;
+            }
+            try self.configureRate(rate);
+            if (self.stream_duration == 0) {
+                const base = if (stream.remote.?.seek_ms == 0 and stream.duration_ms != 0) self.position.load(.acquire) else 0;
+                self.stream_duration = base + stream.duration_ms;
+                self.duration.store(self.stream_duration, .release);
+            }
+            if (stream.metadata.len > 0) {
+                const meta = stream.metadata;
+                stream.metadata = &.{};
+                self.allocator.free(self.metadata);
+                self.metadata = meta;
+            }
+            self.decoded_frames = self.position.load(.acquire) * rate / 1000;
+            try self.resetSilence();
+            if (self.device) |device| if (c.fa_device_start(device) != 0) return error.AudioDeviceUnavailable;
+            self.stream_ready = true;
+        }
         if (self.pcm_offset >= self.pcm.len) {
             const count = stream.pcm.pop(&self.stream_buffer);
             if (count == 0) {
                 if (stream.done.load(.acquire) and stream.pcm.available() == 0) {
-                    if (stream.failed.load(.acquire)) self.last_error.store(@intFromError(error.StreamDecodeFailed), .release);
+                    if (stream.failed.load(.acquire)) {
+                        if (stream.remote != null) self.source_failed.store(true, .release);
+                        self.last_error.store(@intFromError(error.StreamDecodeFailed), .release);
+                    } else if (stream.remote != null and try self.finishRemoteTransition(stream)) {
+                        return;
+                    }
                     self.finished.store(true, .release);
                     stream.deinit();
                     self.stream_worker = null;
@@ -567,13 +621,38 @@ pub const Engine = struct {
         }
         const count = @min(512, (self.pcm.len - self.pcm_offset) / 2);
         var records: [512]Frame = undefined;
-        const gain = if (self.gain_enabled) self.stream_gain else 1;
+        const gain = if (!self.gain_enabled) 1 else if (stream.remote == null) self.stream_gain else dsp.gain((if (self.album_gain) stream.album_gain_db else null) orelse stream.track_gain_db orelse 0);
         for (0..count) |i| {
+            var left = self.pcm[self.pcm_offset] * gain;
+            var right = self.pcm[self.pcm_offset + 1] * gain;
+            if (stream.remote != null) try self.mixFollow(self.stream_duration * self.rate / 1000, &left, &right);
             self.decoded_frames = if (self.silence) |*filter| self.silence_base + filter.positions.items[self.pcm_offset / 2] else self.decoded_frames + 1;
-            records[i] = .{ .left = self.pcm[self.pcm_offset] * gain, .right = self.pcm[self.pcm_offset + 1] * gain, .position = self.decoded_frames * 1000 / self.rate, .duration = self.stream_duration, .generation = self.sequence, .index = -1 };
+            records[i] = .{ .left = left, .right = right, .position = self.decoded_frames * 1000 / self.rate, .duration = self.stream_duration, .generation = self.sequence, .index = -1 };
             self.pcm_offset += 2;
         }
         _ = self.output.push(records[0..count]);
+    }
+    fn finishRemoteTransition(self: *Engine, stream: *@import("stream_decoder.zig").Worker) !bool {
+        if (self.follow == null) {
+            const next = (try self.queue.peek(self.mode)) orelse return false;
+            const following = self.open(self.queue.entries.items[next]) catch return false;
+            self.prepareFollow(next, following);
+        }
+        if (self.follow.?.rate != self.rate) {
+            if (!self.drainedForRateChange()) {
+                c.fa_sleep_ms(1);
+                return true;
+            }
+            c.fa_device_stop(self.device);
+            try self.configureRate(self.follow.?.rate);
+            if (self.device) |device| {
+                if (c.fa_device_start(device) != 0) return error.AudioDeviceUnavailable;
+            }
+        }
+        stream.deinit();
+        self.stream_worker = null;
+        self.promote();
+        return true;
     }
     fn pump(self: *Engine) !void {
         var records: [512]Frame = undefined;
@@ -619,42 +698,45 @@ pub const Engine = struct {
             var left = self.pcm[self.pcm_offset] * self.current_gain;
             var right = self.pcm[self.pcm_offset + 1] * self.current_gain;
             const end_frame = self.current.?.duration_ms * self.rate / 1000;
-            const fade_frames = @min(@as(u64, self.crossfade_ms) * self.rate / 1000, end_frame / 2);
-            if (!self.silence_enabled and fade_frames > 0 and end_frame > 0 and self.decoded_frames >= end_frame - fade_frames) {
-                if (self.follow == null and self.follow_index == null) {
-                    if (try self.queue.peek(self.mode)) |next| {
-                        if (self.open(self.queue.entries.items[next]) catch null) |following| {
-                            self.prepareFollow(next, following);
-                        } else self.follow_index = next;
-                    }
-                }
-                if (self.follow != null and self.follow.?.rate == self.rate) {
-                    const follow = &self.follow.?;
-                    if (self.follow_offset >= self.follow_pcm.len) {
-                        self.follow_pcm = try follow.read();
-                        self.follow_offset = 0;
-                    }
-                    if (self.follow_offset + 1 < self.follow_pcm.len) {
-                        const t = @as(f32, @floatFromInt(self.follow_frames)) / @as(f32, @floatFromInt(fade_frames));
-                        var lead = [2]f32{ left, right };
-                        var incoming = [2]f32{ self.follow_pcm[self.follow_offset] * self.follow_gain, self.follow_pcm[self.follow_offset + 1] * self.follow_gain };
-                        if (self.soundstage) {
-                            dsp.soundstage(&lead, t, 0.55, t);
-                            dsp.soundstage(&incoming, 0, 0.55, 1 - t);
-                        }
-                        left = dsp.crossfade(lead[0], incoming[0], t);
-                        right = dsp.crossfade(lead[1], incoming[1], t);
-                        self.follow_offset += 2;
-                        self.follow_frames += 1;
-                    }
-                }
-            }
+            try self.mixFollow(end_frame, &left, &right);
             self.decoded_frames = if (self.silence) |*silence| self.silence_base + silence.positions.items[self.pcm_offset / 2] else self.decoded_frames + 1;
             self.pcm_offset += 2;
             records[count] = .{ .left = left, .right = right, .position = self.decoded_frames * 1000 / self.rate, .duration = self.current.?.duration_ms, .generation = self.sequence, .index = if (self.queue.selected) |index| @intCast(index) else -1 };
             count += 1;
         }
         _ = self.output.push(records[0..count]);
+    }
+    fn mixFollow(self: *Engine, end_frame: u64, left: *f32, right: *f32) !void {
+        const fade_frames = @min(@as(u64, self.crossfade_ms) * self.rate / 1000, end_frame / 2);
+        if (!self.silence_enabled and fade_frames > 0 and end_frame > 0 and self.decoded_frames >= end_frame - fade_frames) {
+            if (self.follow == null and self.follow_index == null) {
+                if (try self.queue.peek(self.mode)) |next| {
+                    if (self.open(self.queue.entries.items[next]) catch null) |following| {
+                        self.prepareFollow(next, following);
+                    } else self.follow_index = next;
+                }
+            }
+            if (self.follow != null and self.follow.?.rate == self.rate) {
+                const follow = &self.follow.?;
+                if (self.follow_offset >= self.follow_pcm.len) {
+                    self.follow_pcm = try follow.read();
+                    self.follow_offset = 0;
+                }
+                if (self.follow_offset + 1 < self.follow_pcm.len) {
+                    const t = @as(f32, @floatFromInt(self.follow_frames)) / @as(f32, @floatFromInt(fade_frames));
+                    var lead = [2]f32{ left.*, right.* };
+                    var incoming = [2]f32{ self.follow_pcm[self.follow_offset] * self.follow_gain, self.follow_pcm[self.follow_offset + 1] * self.follow_gain };
+                    if (self.soundstage) {
+                        dsp.soundstage(&lead, t, 0.55, t);
+                        dsp.soundstage(&incoming, 0, 0.55, 1 - t);
+                    }
+                    left.* = dsp.crossfade(lead[0], incoming[0], t);
+                    right.* = dsp.crossfade(lead[1], incoming[1], t);
+                    self.follow_offset += 2;
+                    self.follow_frames += 1;
+                }
+            }
+        }
     }
     fn prepareFollow(self: *Engine, index: usize, following: decoder.Decoder) void {
         self.follow = following;
@@ -665,7 +747,7 @@ pub const Engine = struct {
         self.follow_gain = self.entryGain(self.queue.entries.items[index], &self.follow.?);
     }
     fn promote(self: *Engine) void {
-        self.current.?.deinit();
+        if (self.current) |*current| current.deinit();
         self.current = self.follow;
         self.follow = null;
         self.queue.commit(self.follow_index.?, self.mode);

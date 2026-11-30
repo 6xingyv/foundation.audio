@@ -35,6 +35,18 @@ export fn fa_engine_play(engine: *Engine, path: [*:0]const u8) bool {
     var request: Request = .{ .kind = .play_path, .path = @import("std").mem.span(path) };
     return engine.submit(&request);
 }
+export fn fa_engine_play_source(engine: *Engine, source: ?*const @import("audio_source.zig").Source, seekable: bool, start_ms: u64, seek_ms: u64, duration_ms: u64, paused: bool) bool {
+    const callbacks = (source orelse return false).*;
+    if (!callbacks.valid()) return false;
+    var r: Request = .{ .kind = .play_source, .source = callbacks, .a = @intFromBool(seekable), .b = @intFromBool(paused), .start_ms = start_ms, .seek_ms = seek_ms, .duration_ms = duration_ms };
+    return engine.submit(&r);
+}
+export fn fa_engine_state(engine: *Engine) u32 {
+    return engine.state.load(.acquire);
+}
+export fn fa_engine_source_failed(engine: *Engine) bool {
+    return engine.source_failed.load(.acquire);
+}
 export fn fa_engine_pause(engine: *Engine, paused: bool) void {
     engine.setPaused(paused);
 }
@@ -183,6 +195,96 @@ test "headless playback, pause clock, seek and teardown" {
         engine.render(&buffer);
     }
     try std.testing.expect(engine.status().position_ms >= 700);
+}
+
+const TestSource = struct {
+    bytes: []const u8,
+    known_size: bool = false,
+    blocked: bool = false,
+    entered: @import("std").atomic.Value(bool) = .init(false),
+    cancelled: @import("std").atomic.Value(u32) = .init(0),
+    closed: @import("std").atomic.Value(u32) = .init(0),
+
+    fn binding(self: *TestSource) @import("audio_source.zig").Source {
+        return .{ .context = self, .read_at = read, .get_size = size, .cancel = cancel, .close = close };
+    }
+    fn read(context: ?*anyopaque, offset: i64, buffer: [*]u8, count: c_int) callconv(.c) c_int {
+        const self: *TestSource = @ptrCast(@alignCast(context.?));
+        self.entered.store(true, .release);
+        while (self.blocked and self.cancelled.load(.acquire) == 0) @import("decoder.zig").c.fa_sleep_ms(1);
+        if (self.cancelled.load(.acquire) != 0 or offset < 0) return -1;
+        if (offset >= self.bytes.len) return 0;
+        const start: usize = @intCast(offset);
+        const length = @min(@as(usize, @intCast(count)), self.bytes.len - start);
+        @memcpy(buffer[0..length], self.bytes[start..][0..length]);
+        return @intCast(length);
+    }
+    fn size(context: ?*anyopaque) callconv(.c) i64 {
+        const self: *TestSource = @ptrCast(@alignCast(context.?));
+        return if (self.known_size) @intCast(self.bytes.len) else -1;
+    }
+    fn cancel(context: ?*anyopaque) callconv(.c) void {
+        const self: *TestSource = @ptrCast(@alignCast(context.?));
+        _ = self.cancelled.fetchAdd(1, .release);
+    }
+    fn close(context: ?*anyopaque) callconv(.c) void {
+        const self: *TestSource = @ptrCast(@alignCast(context.?));
+        _ = self.closed.fetchAdd(1, .release);
+    }
+};
+
+test "source ABI cancels blocked probing on replacement and decodes an unknown-size stream" {
+    const std = @import("std");
+    const c = @import("decoder.zig").c;
+    const input = c.fopen("zig/fixtures/tone.wav", "rb") orelse return error.OpenFailed;
+    defer _ = c.fclose(input);
+    const bytes = try std.testing.allocator.alloc(u8, 256 * 1024);
+    defer std.testing.allocator.free(bytes);
+    const length = c.fread(bytes.ptr, 1, bytes.len, input);
+    try std.testing.expect(length > 0 and length < bytes.len);
+    var blocked: TestSource = .{ .bytes = "", .blocked = true };
+    var sequential: TestSource = .{ .bytes = bytes[0..length] };
+    const engine = fa_engine_create(true) orelse return error.EngineUnavailable;
+    defer fa_engine_destroy(engine);
+    var invalid = blocked.binding();
+    invalid.read_at = null;
+    try std.testing.expect(!fa_engine_play_source(engine, &invalid, false, 0, 0, 1000, false));
+    try std.testing.expect(fa_engine_play_source(engine, &blocked.binding(), false, 0, 0, 1000, false));
+    for (0..100) |_| {
+        if (blocked.entered.load(.acquire)) break;
+        c.fa_sleep_ms(1);
+    }
+    try std.testing.expect(blocked.entered.load(.acquire));
+    fa_engine_pause(engine, true);
+    try std.testing.expect(engine.status().paused != 0);
+    try std.testing.expect(fa_engine_play_source(engine, &sequential.binding(), true, 4200, 0, 5200, false));
+    try std.testing.expectEqual(@as(u32, 1), blocked.cancelled.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), blocked.closed.load(.acquire));
+    var pcm: [960]f32 = undefined;
+    var energy: f64 = 0;
+    for (0..50) |_| {
+        c.fa_sleep_ms(2);
+        engine.render(&pcm);
+        for (pcm) |value| energy += value * value;
+        if (energy > 10) break;
+    }
+    try std.testing.expect(energy > 10);
+    try std.testing.expect(engine.status().position_ms > 4200);
+    try std.testing.expect(!fa_engine_source_failed(engine));
+    try std.testing.expect(fa_engine_stop(engine));
+    try std.testing.expectEqual(@as(u32, 1), sequential.closed.load(.acquire));
+
+    var positioned: TestSource = .{ .bytes = sequential.bytes, .known_size = true };
+    try std.testing.expect(fa_engine_play_source(engine, &positioned.binding(), true, 500, 500, 1000, false));
+    for (0..50) |_| {
+        c.fa_sleep_ms(2);
+        engine.render(&pcm);
+        if (engine.status().position_ms > 500) break;
+    }
+    try std.testing.expect(engine.status().position_ms > 500);
+    try std.testing.expect(!fa_engine_source_failed(engine));
+    try std.testing.expect(fa_engine_stop(engine));
+    try std.testing.expectEqual(@as(u32, 1), positioned.closed.load(.acquire));
 }
 
 test "cast remux produces decodable Matroska at requested position" {
@@ -364,11 +466,15 @@ test "source announces assets and waits for distinct ready peers before commit" 
     var epoch: std.atomic.Value(u32) = .init(0);
     try source.serveAsset("one", hash, testDescriptor(asset_file), &epoch, 0);
     c.rewind(asset_file);
-    const e = try Engine.create(a, true); defer e.destroy();
-    var renderer = try FabricRenderer.init(a, e, "one"); defer renderer.deinit();
-    const reply = try renderer.control(mock.messages.items[0]); defer a.free(reply);
+    const e = try Engine.create(a, true);
+    defer e.destroy();
+    var renderer = try FabricRenderer.init(a, e, "one");
+    defer renderer.deinit();
+    const reply = try renderer.control(mock.messages.items[0]);
+    defer a.free(reply);
     try renderer.acceptAsset(testDescriptor(asset_file));
-    const cover = (try renderer.cover()).?; defer a.free(cover);
+    const cover = (try renderer.cover()).?;
+    defer a.free(cover);
     try std.testing.expectEqualStrings("cover", cover);
     try source.command(.pause, 7);
     try source.seek(7, 500);
