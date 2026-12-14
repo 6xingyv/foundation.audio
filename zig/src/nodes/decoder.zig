@@ -1,5 +1,5 @@
 const std = @import("std");
-pub const c = @import("c.zig").api;
+pub const c = @import("../c.zig").api;
 const native = @import("builtin").os.tag;
 const os = struct {
     extern "c" fn dup(c_int) c_int;
@@ -41,10 +41,10 @@ pub const Decoder = struct {
     packet: ?*c.AVPacket = null,
     io: ?*c.AVIOContext = null,
     file: ?*c.FILE = null,
-    positioned: ?*@import("file_io.zig").File = null,
-    source_input: ?*@import("audio_source.zig").Input = null,
-    input: ?*@import("stream.zig").Input = null,
-    stream_header: ?@import("transport.zig").MediaHeader = null,
+    positioned: ?*@import("../file_io.zig").File = null,
+    source_input: ?*@import("../audio_source.zig").Input = null,
+    input: ?*@import("../stream.zig").Input = null,
+    stream_header: ?@import("../transport.zig").MediaHeader = null,
     stream_index: c_int = -1,
     rate: u32,
     channels: u16,
@@ -63,7 +63,7 @@ pub const Decoder = struct {
     }
     pub fn openFd(allocator: std.mem.Allocator, original: c_int, rate: u32, channels: u16) !Decoder {
         const fd = try duplicate(original);
-        const io_file = allocator.create(@import("file_io.zig").File) catch |err| {
+        const io_file = allocator.create(@import("../file_io.zig").File) catch |err| {
             close(fd);
             return err;
         };
@@ -73,7 +73,7 @@ pub const Decoder = struct {
         errdefer self.deinit();
         if (channels == 0 or channels > 32) return error.InvalidOutputFormat;
         const buffer: [*c]u8 = @ptrCast(c.av_malloc(32768) orelse return error.OutOfMemory);
-        self.io = c.avio_alloc_context(buffer, 32768, 0, io_file, @import("file_io.zig").File.read, null, @import("file_io.zig").File.seek);
+        self.io = c.avio_alloc_context(buffer, 32768, 0, io_file, @import("../file_io.zig").File.read, null, @import("../file_io.zig").File.seek);
         if (self.io == null) {
             c.av_free(buffer);
             return error.OutOfMemory;
@@ -100,8 +100,8 @@ pub const Decoder = struct {
         try self.initialize(null);
         return self;
     }
-    pub fn openSource(allocator: std.mem.Allocator, source: @import("audio_source.zig").Source, seekable: bool, rate: u32) !Decoder {
-        const Input = @import("audio_source.zig").Input;
+    pub fn openSource(allocator: std.mem.Allocator, source: @import("../audio_source.zig").Source, seekable: bool, rate: u32) !Decoder {
+        const Input = @import("../audio_source.zig").Input;
         const input = try allocator.create(Input);
         input.* = .{ .source = source };
         var self: Decoder = .{ .allocator = allocator, .source_input = input, .rate = rate, .channels = 2 };
@@ -121,7 +121,7 @@ pub const Decoder = struct {
         return self;
     }
     pub fn openStream(allocator: std.mem.Allocator, original: c_int, epoch: *const std.atomic.Value(u32), expected: u32, hint: ?[:0]const u8, rate: u32) !Decoder {
-        const input = try allocator.create(@import("stream.zig").Input);
+        const input = try allocator.create(@import("../stream.zig").Input);
         input.* = .{ .fd = duplicate(original) catch |err| {
             allocator.destroy(input);
             return err;
@@ -130,7 +130,7 @@ pub const Decoder = struct {
         errdefer self.deinit();
         var header: [28]u8 = undefined;
         try input.exact(&header);
-        self.stream_header = @import("transport.zig").MediaHeader.decode(&header);
+        self.stream_header = @import("../transport.zig").MediaHeader.decode(&header);
         if (self.stream_header.?.byte_length != 0) input.remaining = self.stream_header.?.byte_length;
         input.allocator = allocator;
         input.recording = true;
@@ -157,7 +157,7 @@ pub const Decoder = struct {
     fn setupStream(self: *Decoder, hinted: bool) !void {
         const input = self.input.?;
         const buffer: [*c]u8 = @ptrCast(c.av_malloc(32768) orelse return error.OutOfMemory);
-        self.io = c.avio_alloc_context(buffer, 32768, 0, input, @import("stream.zig").Input.packet, null, null);
+        self.io = c.avio_alloc_context(buffer, 32768, 0, input, @import("../stream.zig").Input.packet, null, null);
         if (self.io == null) {
             c.av_free(buffer);
             return error.OutOfMemory;
@@ -200,6 +200,13 @@ pub const Decoder = struct {
         c.av_channel_layout_default(&layout, self.channels);
         defer c.av_channel_layout_uninit(&layout);
         if (c.swr_alloc_set_opts2(&self.resampler, &layout, c.AV_SAMPLE_FMT_FLT, @intCast(self.rate), &self.codec.?.ch_layout, self.codec.?.sample_fmt, self.codec.?.sample_rate, 0, null) < 0) return error.ResamplerFailed;
+        // Format negotiation happens before the decoder worker starts. SWR
+        // performs the one rate conversion into the graph's clock, if needed.
+        if (self.rate != @as(u32, @intCast(self.codec.?.sample_rate))) {
+            if (c.av_opt_set_int(self.resampler, "filter_size", 64, 0) < 0 or
+                c.av_opt_set_int(self.resampler, "exact_rational", 1, 0) < 0)
+                return error.ResamplerFailed;
+        }
         if (c.swr_init(self.resampler) < 0) return error.ResamplerFailed;
         self.frame = c.av_frame_alloc() orelse return error.OutOfMemory;
         self.packet = c.av_packet_alloc() orelse return error.OutOfMemory;

@@ -2,8 +2,8 @@ const std = @import("std");
 const j = @import("native");
 const Engine = @import("engine.zig").Engine;
 const Request = @import("engine.zig").Request;
-const Decoder = @import("decoder.zig").Decoder;
-const c = @import("decoder.zig").c;
+const Decoder = @import("nodes/decoder.zig").Decoder;
+const c = @import("nodes/decoder.zig").c;
 const allocator = std.heap.c_allocator;
 const Env = [*c]j.JNIEnv;
 const Cast = @import("cast.zig").Cast;
@@ -197,9 +197,12 @@ fn init(_: Env, _: j.jobject, _: j.jobject) callconv(.c) void {
     _ = engine();
 }
 fn play(env: Env, _: j.jobject, value: j.jstring) callconv(.c) j.jboolean {
+    return playPath(env, null, value, 0);
+}
+fn playPath(env: Env, _: j.jobject, value: j.jstring, paused: j.jboolean) callconv(.c) j.jboolean {
     const path = fromString(env, value) catch return 0;
     defer allocator.free(path);
-    var request: Request = .{ .kind = .play_path, .path = path };
+    var request: Request = .{ .kind = .play_path, .path = path, .b = paused };
     return submit(&request);
 }
 fn playFd(_: Env, _: j.jobject, fd: j.jint) callconv(.c) j.jboolean {
@@ -219,11 +222,14 @@ const JavaSource = struct {
         attached: bool,
     };
     fn attach(self: *JavaSource) ?ThreadEnv {
+        return attachVm(self.vm);
+    }
+    fn attachVm(vm: [*c]j.JavaVM) ?ThreadEnv {
         var output: ?*anyopaque = null;
-        switch (self.vm.*.*.GetEnv.?(self.vm, &output, j.JNI_VERSION_1_6)) {
+        switch (vm.*.*.GetEnv.?(vm, &output, j.JNI_VERSION_1_6)) {
             j.JNI_OK => return .{ .env = @ptrCast(@alignCast(output)), .attached = false },
             j.JNI_EDETACHED => {
-                if (self.vm.*.*.AttachCurrentThread.?(self.vm, @ptrCast(&output), null) != j.JNI_OK) return null;
+                if (vm.*.*.AttachCurrentThread.?(vm, @ptrCast(&output), null) != j.JNI_OK) return null;
                 return .{ .env = @ptrCast(@alignCast(output)), .attached = true };
             },
             else => return null,
@@ -274,8 +280,126 @@ const JavaSource = struct {
         env.*.*.DeleteGlobalRef.?(env, self.object);
     }
 };
+const stem_separator = @import("nodes/separation.zig");
+const JavaSeparator = struct {
+    vm: [*c]j.JavaVM,
+    object: j.jobject,
+    infer_id: j.jmethodID,
+    close_id: j.jmethodID,
+
+    fn infer(context: ?*anyopaque, input: *const [stem_separator.input_size]f32, output: *[stem_separator.output_size]f32, reset: bool) callconv(.c) bool {
+        const self: *JavaSeparator = @ptrCast(@alignCast(context.?));
+        const thread = JavaSource.attachVm(self.vm) orelse return false;
+        defer if (thread.attached) {
+            _ = self.vm.*.*.DetachCurrentThread.?(self.vm);
+        };
+        const env = thread.env;
+        const x = env.*.*.NewDirectByteBuffer.?(env, @constCast(input), @sizeOf(@TypeOf(input.*)));
+        if (JavaSource.clearException(env) or x == null) return false;
+        defer env.*.*.DeleteLocalRef.?(env, x);
+        const y = env.*.*.NewDirectByteBuffer.?(env, output, @sizeOf(@TypeOf(output.*)));
+        if (JavaSource.clearException(env) or y == null) return false;
+        defer env.*.*.DeleteLocalRef.?(env, y);
+        const values = [_]j.jvalue{ .{ .l = x }, .{ .l = y }, .{ .z = @intFromBool(reset) } };
+        const ok = env.*.*.CallBooleanMethodA.?(env, self.object, self.infer_id, &values);
+        return !JavaSource.clearException(env) and ok != 0;
+    }
+    fn close(context: ?*anyopaque) callconv(.c) void {
+        const self: *JavaSeparator = @ptrCast(@alignCast(context.?));
+        defer allocator.destroy(self);
+        const thread = JavaSource.attachVm(self.vm) orelse return;
+        defer if (thread.attached) {
+            _ = self.vm.*.*.DetachCurrentThread.?(self.vm);
+        };
+        const env = thread.env;
+        env.*.*.CallVoidMethodA.?(env, self.object, self.close_id, null);
+        _ = JavaSource.clearException(env);
+        env.*.*.DeleteGlobalRef.?(env, self.object);
+    }
+};
+fn setStemSeparator(env: Env, _: j.jobject, object: j.jobject) callconv(.c) j.jboolean {
+    return bindStemSeparator(env, object, 0, 0);
+}
+fn setAutoMixSeparator(env: Env, _: j.jobject, lane: j.jint, object: j.jobject) callconv(.c) j.jboolean {
+    if (lane < 0 or lane > 1) return 0;
+    return bindStemSeparator(env, object, lane, 1);
+}
+fn bindStemSeparator(env: Env, object: j.jobject, lane: i64, paired: i64) j.jboolean {
+    var r: Request = .{ .kind = .separator, .a = lane, .b = paired };
+    if (object == null) return submit(&r);
+    const class = env.*.*.GetObjectClass.?(env, object);
+    defer env.*.*.DeleteLocalRef.?(env, class);
+    const infer_id = env.*.*.GetMethodID.?(env, class, "infer", "(Ljava/nio/ByteBuffer;Ljava/nio/ByteBuffer;Z)Z") orelse return 0;
+    const close_id = env.*.*.GetMethodID.?(env, class, "close", "()V") orelse return 0;
+    var vm: [*c]j.JavaVM = null;
+    if (env.*.*.GetJavaVM.?(env, &vm) != j.JNI_OK) return 0;
+    const context = allocator.create(JavaSeparator) catch return 0;
+    const ref = env.*.*.NewGlobalRef.?(env, object) orelse {
+        allocator.destroy(context);
+        return 0;
+    };
+    context.* = .{ .vm = vm, .object = ref, .infer_id = infer_id, .close_id = close_id };
+    r.separator_model = .{ .context = context, .infer = JavaSeparator.infer, .close = JavaSeparator.close };
+    const ok = submit(&r);
+    if (ok == 0) {
+        env.*.*.DeleteGlobalRef.?(env, ref);
+        allocator.destroy(context);
+    }
+    return ok;
+}
+fn setSingPitch(_: Env, _: j.jobject, semitones: j.jint) callconv(.c) j.jboolean {
+    const e = engine() orelse return 0;
+    return @intFromBool(e.setSingPitch(semitones));
+}
+fn setStemGain(_: Env, _: j.jobject, stem: j.jint, gain: j.jfloat) callconv(.c) j.jboolean {
+    const e = engine() orelse return 0;
+    if (stem < 0 or stem >= e.render_nodes.stems.gain.len or !std.math.isFinite(gain) or gain < 0 or gain > 4) return 0;
+    e.render_nodes.stems.gain[@intCast(stem)].store(@bitCast(gain), .release);
+    return 1;
+}
+fn mixHints(env: Env, object: j.jintArray) !?[10]i32 {
+    if (object == null) return null;
+    const length = env.*.*.GetArrayLength.?(env, object);
+    if (length < 8 or length > 10) return error.InvalidMixHints;
+    var wire: [10]i32 = @splat(0);
+    env.*.*.GetIntArrayRegion.?(env, object, 0, length, &wire);
+    if (JavaSource.clearException(env)) return error.InvalidMixHints;
+    return wire;
+}
+fn setMixHints(env: Env, _: j.jobject, object: j.jintArray) callconv(.c) j.jboolean {
+    var request: Request = .{ .kind = .mix_hints, .mix_hints = mixHints(env, object) catch return 0 };
+    return submit(&request);
+}
+fn getPresentationClock(env: Env, _: j.jobject, object: j.jobject) callconv(.c) j.jboolean {
+    const e = engine() orelse return 0;
+    const point = e.presentationClock() orelse return 0;
+    const bytes = direct(env, object, 48) orelse return 0;
+    std.mem.writeInt(u64, bytes[0..8], point.media_time_us, .little);
+    std.mem.writeInt(u64, bytes[8..16], point.graph_frame, .little);
+    std.mem.writeInt(u64, bytes[16..24], point.render_time_ns, .little);
+    std.mem.writeInt(u64, bytes[24..32], point.generation, .little);
+    std.mem.writeInt(u32, bytes[32..36], point.sample_rate, .little);
+    std.mem.writeInt(u32, bytes[36..40], point.latency_frames, .little);
+    std.mem.writeInt(u64, bytes[40..48], point.presentation_time_ns, .little);
+    return 1;
+}
 fn playSource(env: Env, _: j.jobject, object: j.jobject, seekable: j.jboolean, start_ms: j.jlong, seek_ms: j.jlong, duration_ms: j.jlong, paused: j.jboolean) callconv(.c) j.jboolean {
-    if (object == null or start_ms < 0 or seek_ms < 0 or duration_ms < 0) return 0;
+    if (start_ms < 0 or seek_ms < 0 or duration_ms < 0) return 0;
+    return submitSource(env, object, .{ .kind = .play_source, .a = seekable, .b = paused, .start_ms = @intCast(start_ms), .seek_ms = @intCast(seek_ms), .duration_ms = @intCast(duration_ms) });
+}
+fn prepareSource(env: Env, _: j.jobject, object: j.jobject, seekable: j.jboolean, duration_ms: j.jlong) callconv(.c) j.jboolean {
+    if (duration_ms < 0) return 0;
+    return submitSource(env, object, .{ .kind = .prepare_source, .a = seekable, .duration_ms = @intCast(duration_ms) });
+}
+fn prepareTransitionSource(env: Env, _: j.jobject, object: j.jobject, seekable: j.jboolean, duration_ms: j.jlong, id: j.jlong, hints: j.jintArray) callconv(.c) j.jboolean {
+    if (duration_ms < 0 or id <= 0) return 0;
+    return submitSource(env, object, .{
+        .kind = .prepare_source, .a = seekable, .duration_ms = @intCast(duration_ms),
+        .transition_id = @intCast(id), .mix_hints = mixHints(env, hints) catch return 0,
+    });
+}
+fn submitSource(env: Env, object: j.jobject, request: Request) j.jboolean {
+    if (object == null) return 0;
     const class = env.*.*.GetObjectClass.?(env, object);
     defer env.*.*.DeleteLocalRef.?(env, class);
     const read_id = env.*.*.GetMethodID.?(env, class, "readAt", "(JLjava/nio/ByteBuffer;)I") orelse return 0;
@@ -290,15 +414,8 @@ fn playSource(env: Env, _: j.jobject, object: j.jobject, seekable: j.jboolean, s
         return 0;
     };
     context.* = .{ .vm = vm, .object = reference, .read_id = read_id, .size_id = size_id, .cancel_id = cancel_id, .close_id = close_id };
-    var r: Request = .{
-        .kind = .play_source,
-        .source = .{ .context = context, .read_at = JavaSource.read, .get_size = JavaSource.size, .cancel = JavaSource.cancel, .close = JavaSource.close },
-        .a = seekable,
-        .b = paused,
-        .start_ms = @intCast(start_ms),
-        .seek_ms = @intCast(seek_ms),
-        .duration_ms = @intCast(duration_ms),
-    };
+    var r = request;
+    r.source = .{ .context = context, .read_at = JavaSource.read, .get_size = JavaSource.size, .cancel = JavaSource.cancel, .close = JavaSource.close };
     const accepted = submit(&r);
     if (accepted == 0) {
         env.*.*.DeleteGlobalRef.?(env, reference);
@@ -324,6 +441,21 @@ fn addToQueue(env: Env, _: j.jobject, value: j.jstring) callconv(.c) j.jboolean 
     defer allocator.free(path);
     var r: Request = .{ .kind = .add_path, .path = path };
     return submit(&r);
+}
+fn prepareTransitionPath(env: Env, _: j.jobject, value: j.jstring, id: j.jlong, hints: j.jintArray) callconv(.c) j.jboolean {
+    if (id <= 0) return 0;
+    const path = fromString(env, value) catch return 0;
+    defer allocator.free(path);
+    var request: Request = .{ .kind = .prepare_path, .path = path, .transition_id = @intCast(id), .mix_hints = mixHints(env, hints) catch return 0 };
+    return submit(&request);
+}
+fn cancelPreparedTransition(_: Env, _: j.jobject, id: j.jlong) callconv(.c) j.jboolean {
+    if (id <= 0) return 0;
+    var request: Request = .{ .kind = .cancel_prepared, .transition_id = @intCast(id) };
+    return @intFromBool(submit(&request) != 0 and request.b != 0);
+}
+fn getPresentedTransition(_: Env, _: j.jobject) callconv(.c) j.jlong {
+    return if (engine()) |e| @intCast(e.presented_transition.load(.acquire)) else 0;
 }
 fn addToQueueFd(_: Env, _: j.jobject, fd: j.jint) callconv(.c) j.jboolean {
     var r: Request = .{ .kind = .add_fd, .a = fd };
@@ -402,7 +534,14 @@ fn getPlaybackStatusDirect(env: Env, _: j.jobject, object: j.jobject) callconv(.
 fn getSpectrumPowerDirect(env: Env, _: j.jobject, object: j.jobject) callconv(.c) j.jboolean {
     const e = engine() orelse return 0;
     const bytes = direct(env, object, 16) orelse return 0;
-    const power = e.presentedSpectrum();
+    return writeSpectrum(bytes, e.presentedSpectrum());
+}
+fn getVisualSpectrumDirect(env: Env, _: j.jobject, object: j.jobject) callconv(.c) j.jboolean {
+    const e = engine() orelse return 0;
+    const bytes = direct(env, object, 16) orelse return 0;
+    return writeSpectrum(bytes, e.visualSpectrum());
+}
+fn writeSpectrum(bytes: []u8, power: @import("nodes/spectrum.zig").Power) j.jboolean {
     std.mem.writeInt(u32, bytes[0..4], @bitCast(power.low), .little);
     std.mem.writeInt(u32, bytes[4..8], @bitCast(power.mid), .little);
     std.mem.writeInt(u32, bytes[8..12], @bitCast(power.high), .little);
@@ -532,7 +671,11 @@ fn getDiagnosticLog(env: Env, _: j.jobject) callconv(.c) j.jstring {
     var buffer: [512]u8 = undefined;
     const error_code = e.last_error.load(.acquire);
     const last_error = if (error_code == 0) "none" else @errorName(@errorFromInt(@as(u16, @intCast(error_code))));
-    const text = std.fmt.bufPrint(&buffer, "backend=zig\nposition_ms={d}\nbuffered_frames={d}\nunderruns={d}\nlast_error={s}\nai=disabled", .{ e.position.load(.acquire), e.output.available(), e.underruns.load(.acquire), last_error }) catch return null;
+    const text = std.fmt.bufPrint(&buffer, "backend=zig\nposition_ms={d}\nbuffered_frames={d}\nunderruns={d}\nlast_error={s}\nmix_style={s}\nmix_span_ms={d}\nmix_fallback={s}\nmix_stems_unready_frames_total={d}", .{
+        e.position.load(.acquire), e.output.available(), e.underruns.load(.acquire), last_error,
+        @tagName(e.executed_style.load(.monotonic)), e.executed_span_ms.load(.monotonic),
+        @tagName(e.mix_fallback.load(.monotonic)), e.render_nodes.separated_mixer.dry_frames.load(.monotonic),
+    }) catch return null;
     return toString(env, text);
 }
 const Clock = extern struct { position_ms: u64, is_paused: u8, duration_ms: u64 };
@@ -601,7 +744,7 @@ fn decodeMusicAnalysisPcm(_: Env, _: j.jobject, _: j.jint) callconv(.c) j.jobjec
 }
 comptime {
     const prefix = "Java_com_mocharealm_foundation_audio_AudioEngine_";
-    for (.{ "init", "play", "playFd", "pause", "resume", "stop", "addToQueue", "addToQueueFd", "clearQueue", "setQueueIndex", "getQueueIndex", "moveQueueItem", "seekTo", "skipToNext", "skipToPrevious", "setCrossfadeDuration", "setEbuR128Enabled", "setAlbumReplayGain", "setEqualizer", "setQueueEbuR128Gain", "setPlayMode", "setSilenceRemoval", "getPlaybackStatusDirect", "getSpectrumPowerDirect", "extractMetadataFdDirect", "releaseMetadataBuffer", "getDiagnosticLog", "calculateEbuR128Album", "setKaraokeEnabled", "setKaraokeFadeMs", "getKaraokeStatusDirect", "decodeMusicAnalysisPcm" }) |name| {
+    for (.{ "init", "play", "playFd", "pause", "resume", "stop", "addToQueue", "addToQueueFd", "clearQueue", "setQueueIndex", "getQueueIndex", "moveQueueItem", "seekTo", "skipToNext", "skipToPrevious", "setCrossfadeDuration", "setEbuR128Enabled", "setAlbumReplayGain", "setEqualizer", "setQueueEbuR128Gain", "setPlayMode", "setSilenceRemoval", "getPlaybackStatusDirect", "getSpectrumPowerDirect", "getVisualSpectrumDirect", "extractMetadataFdDirect", "releaseMetadataBuffer", "getDiagnosticLog", "calculateEbuR128Album", "setKaraokeEnabled", "setKaraokeFadeMs", "getKaraokeStatusDirect", "decodeMusicAnalysisPcm" }) |name| {
         @export(&@field(@This(), name), .{ .name = prefix ++ name });
     }
     @export(&releaseMetadataBuffer, .{ .name = prefix ++ "releaseMusicAnalysisPcm" });
@@ -615,6 +758,18 @@ comptime {
     @export(&setSoundstageCrossfade, .{ .name = prefix ++ "setSoundstageCrossfade" });
     @export(&getPlaybackStatus, .{ .name = prefix ++ "getPlaybackStatus" });
     @export(&playSource, .{ .name = prefix ++ "playSource" });
+    @export(&playPath, .{ .name = prefix ++ "playPath" });
+    @export(&prepareSource, .{ .name = prefix ++ "prepareSource" });
+    @export(&prepareTransitionSource, .{ .name = prefix ++ "prepareTransitionSource" });
+    @export(&prepareTransitionPath, .{ .name = prefix ++ "prepareTransitionPath" });
+    @export(&cancelPreparedTransition, .{ .name = prefix ++ "cancelPreparedTransition" });
+    @export(&getPresentedTransition, .{ .name = prefix ++ "getPresentedTransition" });
+    @export(&setStemSeparator, .{ .name = prefix ++ "setStemSeparator" });
+    @export(&setAutoMixSeparator, .{ .name = prefix ++ "setAutoMixSeparator" });
+    @export(&setSingPitch, .{ .name = prefix ++ "setSingPitch" });
+    @export(&setStemGain, .{ .name = prefix ++ "setStemGain" });
+    @export(&setMixHints, .{ .name = prefix ++ "setMixHints" });
+    @export(&getPresentationClock, .{ .name = prefix ++ "getPresentationClock" });
     @export(&sourceFailed, .{ .name = prefix ++ "sourceFailed" });
     for (.{ "castStreamOpen", "castStreamAwait", "castStreamSeek", "castStreamClose", "playMediaStreamFd" }) |name| @export(&@field(@This(), name), .{ .name = prefix ++ name });
     for (.{ "nativeCreate", "nativeHandleControl", "nativeAttachMediaFd", "nativeAcceptAssetFd", "nativeFeedbackJson", "nativePresentationJson", "nativeCoverBytes", "nativeDestroy" }) |name| @export(&@field(@This(), name), .{ .name = "Java_com_mocharealm_foundation_audio_FabricRenderer_" ++ name });

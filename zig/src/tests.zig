@@ -1,7 +1,7 @@
 test {
     _ = @import("queue.zig");
     _ = @import("ring.zig");
-    _ = @import("dsp.zig");
+    _ = @import("nodes/dsp.zig");
     _ = @import("loudness.zig");
 }
 test {
@@ -17,4 +17,6 @@ test {
     _ = @import("protocol.zig");
 }
 
-test { _ = @import("spectrum.zig"); }
+test { _ = @import("nodes/spectrum.zig"); }
+test { _ = @import("graph/graph_test.zig"); }
+test { _ = @import("nodes/stem_lane.zig"); }

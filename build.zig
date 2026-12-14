@@ -12,6 +12,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }) });
     b.step("test", "Run portable audio behavior tests").dependOn(&b.addRunArtifact(tests).step);
+    const benchmark = b.addExecutable(.{ .name = "audio-graph-benchmark", .root_module = b.createModule(.{
+        .root_source_file = b.path("zig/src/benchmark.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+    }) });
+    b.step("benchmark", "Measure block execution for the playback graph").dependOn(&b.addRunArtifact(benchmark).step);
     const ffmpeg = b.option([]const u8, "ffmpeg", "FFmpeg prefix containing include and lib") orelse b.graph.environ_map.get("FFMPEG_DIR") orelse (if (b.graph.host.result.os.tag == .windows) "ffmpeg-windows-shared" else "/usr");
     const root = b.addModule("foundation_audio", .{
         .root_source_file = b.path("zig/src/root.zig"),

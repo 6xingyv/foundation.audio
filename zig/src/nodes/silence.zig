@@ -1,38 +1,5 @@
 const std = @import("std");
-pub fn gain(db: f32) f32 {
-    return if (std.math.isFinite(db)) std.math.pow(f32, 10, std.math.clamp(db, -60, 24) / 20) else 1;
-}
-pub fn crossfade(a: f32, b: f32, progress: f32) f32 {
-    const t = std.math.clamp(progress, 0, 1);
-    return a * @sqrt(1 - t) + b * @sqrt(t);
-}
-pub fn soundstage(frame: *[2]f32, alpha: f32, side_protect: f32, depth: f32) void {
-    const mid = (frame[0] + frame[1]) * 0.5;
-    const side = (frame[0] - frame[1]) * 0.5;
-    const strength = std.math.clamp(mid * mid / (mid * mid + side * side + 1.0e-8), 0, 1) * std.math.clamp(@abs(mid) * 4, 0, 1);
-    const a = std.math.clamp(alpha, 0, 1);
-    const d = std.math.clamp(depth, 0, 1);
-    const m = mid * (1 - std.math.clamp(a * strength * 0.92, 0, 0.92)) * (1 - 0.75 * d) * (1 - 0.35 * d);
-    const s = side * (1 - std.math.clamp(a * strength * 0.25 * (1 - std.math.clamp(side_protect, 0, 1)), 0, 0.35)) * (1 - 0.75 * d) * (1 + 0.85 * d);
-    frame.* = .{ m + s, m - s };
-}
-pub const Ramp = struct {
-    value: f32 = 1,
-    target: f32 = 1,
-    remaining: u64 = 0,
-    pub fn set(self: *Ramp, target: f32, frames: u64) void {
-        self.target = target;
-        self.remaining = frames;
-        if (frames == 0) self.value = target;
-    }
-    pub fn next(self: *Ramp) f32 {
-        if (self.remaining > 0) {
-            self.value += (self.target - self.value) / @as(f32, @floatFromInt(self.remaining));
-            self.remaining -= 1;
-        }
-        return self.value;
-    }
-};
+
 pub const Silence = struct {
     allocator: std.mem.Allocator,
     threshold: f32,
@@ -101,12 +68,4 @@ test "silence filter preserves short gaps across decoder blocks" {
     try std.testing.expectEqualSlices(f32, &.{ 0, 0, 1, 1 }, try filter.process(&.{ 0, 1, 1, 0, 0 }));
     try std.testing.expectEqualSlices(u64, &.{ 5, 6, 7, 8 }, filter.positions.items);
     try std.testing.expectEqualSlices(f32, &.{1}, try filter.process(&.{ 0, 0, 0, 1, 0 }));
-}
-test "equal power and fade endpoints" {
-    try std.testing.expectApproxEqAbs(@as(f32, 1), crossfade(1, 0, 0), 0.00001);
-    try std.testing.expectApproxEqAbs(@as(f32, 1), crossfade(0, 1, 1), 0.00001);
-    var ramp: Ramp = .{};
-    ramp.set(0, 4);
-    for (0..4) |_| _ = ramp.next();
-    try std.testing.expectEqual(@as(f32, 0), ramp.value);
 }

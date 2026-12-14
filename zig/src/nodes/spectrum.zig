@@ -1,4 +1,5 @@
 const std = @import("std");
+const fft = @import("fft.zig");
 
 /// Read-only power of the 30–300, 300–3500 and >3500 Hz output bands.
 /// The audio callback owns all filter/window state. Readers only load atomic snapshots.
@@ -10,6 +11,7 @@ pub const OutputSpectrum = struct {
         values: [3]std.atomic.Value(u32) = .{ .init(0), .init(0), .init(0) },
     };
     const default_rate = 48000;
+    visual: VisualSpectrum = .{},
     rate: u32 = default_rate,
     dc: f32 = @exp(-2.0 * std.math.pi * 30.0 / 48000.0),
     bass: f32 = 1.0 - @exp(-2.0 * std.math.pi * 300.0 / 48000.0),
@@ -36,6 +38,7 @@ pub const OutputSpectrum = struct {
         self.reset();
     }
     pub fn reset(self: *OutputSpectrum) void {
+        self.visual.reset();
         self.previous = .{ 0, 0 };
         self.dc_state = .{ 0, 0 };
         self.bass_state = .{ 0, 0 };
@@ -143,4 +146,114 @@ test "presentation history selects past windows and discards pre-seek samples" {
     try std.testing.expectEqual(@as(f32, 0.4), spectrum.readAt(125).low);
     spectrum.reset();
     try std.testing.expectEqual(@as(u32, 0), spectrum.readAt(110).sequence);
+}
+
+/// Separate from the public linear stereo meter. Only collect mono PCM while
+/// a visualizer is polling. The reader does all FFT and normalization work.
+pub const VisualSpectrum = struct {
+    const Word = std.atomic.Value(u32);
+    const Slot = struct {
+        stamp: Word = .init(0),
+        time: Word = .init(0),
+        rate: Word = .init(0),
+        samples: [fft.fft_size]Word = undefined,
+    };
+    slots: [16]Slot = @splat(.{}),
+    latest: Word = .init(0),
+    cutoff: Word = .init(0),
+    requested: Word = .init(0),
+    cursor: usize = 0,
+    active: bool = false,
+
+    pub fn reset(self: *VisualSpectrum) void {
+        self.cursor = 0;
+        self.cutoff.store(self.latest.load(.monotonic), .release);
+    }
+
+    pub fn begin(self: *VisualSpectrum, now: u32) bool {
+        const last = self.requested.load(.acquire);
+        const enabled = last != 0 and now -% last < 500;
+        if (!enabled and self.active) self.reset();
+        self.active = enabled;
+        return enabled;
+    }
+
+    pub fn capture(self: *VisualSpectrum, left: f32, right: f32, rate: u32, now: u32) void {
+        const seq = self.latest.load(.monotonic) +% 2;
+        const slot = &self.slots[(seq / 2) % self.slots.len];
+        if (self.cursor == 0) slot.stamp.store(seq | 1, .release);
+        const sample = (left + right) * 0.5;
+        slot.samples[self.cursor].store(if (std.math.isFinite(sample)) @bitCast(sample) else 0, .release);
+        self.cursor += 1;
+        if (self.cursor == fft.fft_size) {
+            self.cursor = 0;
+            slot.time.store(now, .monotonic);
+            slot.rate.store(rate, .monotonic);
+            slot.stamp.store(seq, .release);
+            self.latest.store(seq, .release);
+        }
+    }
+
+    pub fn read(self: *VisualSpectrum, now: u32, target: u32) Power {
+        self.requested.store(now, .release);
+        const latest = self.latest.load(.acquire);
+        const cutoff = self.cutoff.load(.acquire);
+        for (0..self.slots.len) |age| {
+            const seq = latest -% (2 * @as(u32, @intCast(age)));
+            if (@as(i32, @bitCast(seq -% cutoff)) <= 0) break;
+            const slot = &self.slots[(seq / 2) % self.slots.len];
+            if (slot.stamp.load(.acquire) != seq) continue;
+            if (@as(i32, @bitCast(target -% slot.time.load(.monotonic))) < 0) continue;
+            var data: [fft.fft_size]fft.Complex = undefined;
+            const rate = slot.rate.load(.monotonic);
+            for (&data, &slot.samples) |*bin, *cell| bin.* = .init(@bitCast(cell.load(.acquire)), 0);
+            if (slot.stamp.load(.acquire) != seq or rate == 0) continue;
+            fft.transform(&data, false);
+            const end = fft.fft_size / 2;
+            var bounds: [4]usize = undefined;
+            for (&bounds, [_]usize{ 20, 300, 3500, 23000 }) |*bin, hz| {
+                bin.* = std.math.clamp(hz * fft.fft_size / rate, 1, end - 1);
+            }
+            var total: f64 = 0;
+            var bands = [3]f64{ 0, 0, 0 };
+            for (data[0..end], 0..) |bin, i| {
+                const energy = bin.re * bin.re + bin.im * bin.im;
+                total += energy;
+                if (i >= bounds[0] and i < bounds[3]) {
+                    const band: usize = if (i < bounds[1]) 0 else if (i < bounds[2]) 1 else 2;
+                    bands[band] += energy;
+                }
+            }
+            if (self.cutoff.load(.acquire) != cutoff) return .{};
+            if (total <= 1 or !std.math.isFinite(total)) return .{ .sequence = seq };
+            const scale = @log10(total) / (6 * total);
+            var levels: [3]f32 = undefined;
+            for (&levels, bands) |*out, band| out.* = @floatCast(@min(1.0, band * scale));
+            return .{ .low = levels[0], .mid = levels[1], .high = levels[2], .sequence = seq };
+        }
+        return .{};
+    }
+};
+
+test "visual spectrum weights FFT shares by overall loudness and selects audible windows" {
+    var visual: VisualSpectrum = .{};
+    try std.testing.expect(!visual.begin(100));
+    _ = visual.read(100, 100);
+    try std.testing.expect(visual.begin(101));
+    for (0..fft.fft_size) |i| {
+        const phase = 2 * std.math.pi * @as(f32, @floatFromInt(i)) / fft.fft_size;
+        const sample = 0.25 * @sin(phase * 4) + 0.125 * @sin(phase * 40);
+        visual.capture(sample, sample, 48000, 120);
+    }
+    for (0..fft.fft_size) |_| visual.capture(0.5, -0.5, 48000, 165);
+    try std.testing.expectEqual(@as(u32, 0), visual.read(170, 119).sequence);
+    const mixed = visual.read(170, 150);
+    const intensity = @log10(@as(f32, 81920)) / 6;
+    try std.testing.expectApproxEqAbs(0.8 * intensity, mixed.low, 0.00001);
+    try std.testing.expectApproxEqAbs(0.2 * intensity, mixed.mid, 0.00001);
+    try std.testing.expect(mixed.high < 0.00001);
+    const silent = visual.read(170, 165);
+    try std.testing.expect(silent.sequence != mixed.sequence and silent.low == 0 and silent.mid == 0 and silent.high == 0);
+    try std.testing.expect(!visual.begin(700));
+    try std.testing.expectEqual(@as(u32, 0), visual.read(700, 700).sequence);
 }

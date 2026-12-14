@@ -32,6 +32,12 @@ pub fn Ring(comptime T: type) type {
             self.read.store(read +% count, .release);
             return count;
         }
+        pub fn discard(self: *Self, limit: usize) usize {
+            const read = self.read.load(.monotonic);
+            const count = @min(limit, self.write.load(.acquire) -% read);
+            self.read.store(read +% count, .release);
+            return count;
+        }
         /// Only when both producer and consumer are stopped.
         pub fn reset(self: *Self) void {
             self.read.store(0, .monotonic);

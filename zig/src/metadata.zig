@@ -1,6 +1,6 @@
 const std = @import("std");
-const Decoder = @import("decoder.zig").Decoder;
-const c = @import("decoder.zig").c;
+const Decoder = @import("nodes/decoder.zig").Decoder;
+const c = @import("nodes/decoder.zig").c;
 pub const magic: u32 = 0x3144464d;
 pub fn fromJson(allocator: std.mem.Allocator, value: std.json.Value, cover: []const u8) ![]u8 {
     if (value != .object or cover.len > 16 * 1024 * 1024) return error.InvalidMetadata;

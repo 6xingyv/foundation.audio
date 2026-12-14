@@ -1,8 +1,8 @@
 const std = @import("std");
 const decoder = @import("decoder.zig");
 const c = decoder.c;
-const Ring = @import("ring.zig").Ring;
-const Source = @import("audio_source.zig").Source;
+const Ring = @import("../ring.zig").Ring;
+const Source = @import("../audio_source.zig").Source;
 /// Progressive demux may block waiting for a complete packet. Isolate it from
 /// engine commands so pause/settings/metadata/seek handover remain responsive.
 pub const Worker = struct {
@@ -13,6 +13,7 @@ pub const Worker = struct {
     duration_ms: u64 = 0,
     track_gain_db: ?f32 = null,
     album_gain_db: ?f32 = null,
+    track: @import("../transition/automix.zig").Track = .{},
     metadata: []u8 = &.{},
     pcm: Ring(f32),
     done: std.atomic.Value(bool) = .init(false),
@@ -29,12 +30,15 @@ pub const Worker = struct {
         return self;
     }
     pub fn open(allocator: std.mem.Allocator, source: Source, seekable: bool, rate: u32, seek_ms: u64) !*Worker {
+        return openBuffered(allocator, source, seekable, rate, seek_ms, 32768);
+    }
+    pub fn openBuffered(allocator: std.mem.Allocator, source: Source, seekable: bool, rate: u32, seek_ms: u64, capacity: usize) !*Worker {
         const self = try allocator.create(Worker);
         errdefer allocator.destroy(self);
         self.* = .{
             .allocator = allocator,
             .remote = .{ .source = source, .seekable = seekable, .rate = rate, .seek_ms = seek_ms },
-            .pcm = try Ring(f32).init(allocator, 32768),
+            .pcm = try Ring(f32).init(allocator, capacity),
         };
         errdefer self.pcm.deinit(allocator);
         self.thread = try std.Thread.spawn(.{}, run, .{self});
@@ -70,7 +74,8 @@ pub const Worker = struct {
             self.duration_ms = source.duration_ms;
             self.track_gain_db = source.replayGain("replaygain_track_gain");
             self.album_gain_db = source.replayGain("replaygain_album_gain");
-            self.metadata = @import("metadata.zig").wire(self.allocator, source) catch &.{};
+            self.track = @import("../transition/automix.zig").Track.read(source);
+            self.metadata = @import("../metadata.zig").wire(self.allocator, source) catch &.{};
             self.rate.store(source.rate, .release);
         }
         while (!self.isCancelled()) {

@@ -1,7 +1,7 @@
 const std = @import("std");
 pub const Mode = enum(u8) { once, list_loop, single_loop, shuffle };
 pub const Item = union(enum) { path: [:0]const u8, fd: c_int };
-pub const Entry = struct { item: Item, gain_db: ?f32 = null, gain_override: bool = false };
+pub const Entry = struct { item: Item, gain_db: ?f32 = null, gain_override: bool = false, transition_id: u64 = 0 };
 
 /// Queue owns path strings. Descriptor ownership belongs to the engine.
 pub const Queue = struct {
@@ -25,9 +25,13 @@ pub const Queue = struct {
         self.* = undefined;
     }
     pub fn addPath(self: *Queue, path: []const u8) !void {
+        return self.addPreparedPath(path, 0);
+    }
+    pub fn addPreparedPath(self: *Queue, path: []const u8, transition_id: u64) !void {
         const owned = try self.allocator.dupeSentinel(u8, path, 0);
         errdefer self.allocator.free(owned);
         try self.add(.{ .path = owned });
+        self.entries.items[self.entries.items.len - 1].transition_id = transition_id;
     }
     pub fn add(self: *Queue, item: Item) !void {
         try self.entries.append(self.allocator, .{ .item = item });

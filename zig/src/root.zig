@@ -1,7 +1,7 @@
 pub const queue = @import("queue.zig");
-pub const dsp = @import("dsp.zig");
+pub const dsp = @import("nodes/dsp.zig");
 pub const ring = @import("ring.zig");
-pub const Decoder = @import("decoder.zig").Decoder;
+pub const Decoder = @import("nodes/decoder.zig").Decoder;
 pub const Engine = @import("engine.zig").Engine;
 pub const Request = @import("engine.zig").Request;
 pub const Cast = @import("cast.zig").Cast;
@@ -10,10 +10,10 @@ pub const fabric_source = @import("source.zig");
 pub const protocol = @import("protocol.zig");
 pub const assets = @import("assets.zig");
 pub const transport = @import("transport.zig");
-fn testDescriptor(file: *@import("decoder.zig").c.FILE) c_int {
+fn testDescriptor(file: *@import("nodes/decoder.zig").c.FILE) c_int {
     const fd = struct {
-        extern "c" fn _fileno(*@import("decoder.zig").c.FILE) c_int;
-        extern "c" fn fileno(*@import("decoder.zig").c.FILE) c_int;
+        extern "c" fn _fileno(*@import("nodes/decoder.zig").c.FILE) c_int;
+        extern "c" fn fileno(*@import("nodes/decoder.zig").c.FILE) c_int;
     };
     return if (@import("builtin").os.tag == .windows) fd._fileno(file) else fd.fileno(file);
 }
@@ -32,7 +32,10 @@ export fn fa_engine_destroy(engine: ?*Engine) void {
     if (engine) |e| e.destroy();
 }
 export fn fa_engine_play(engine: *Engine, path: [*:0]const u8) bool {
-    var request: Request = .{ .kind = .play_path, .path = @import("std").mem.span(path) };
+    return fa_engine_play_path(engine, path, false);
+}
+export fn fa_engine_play_path(engine: *Engine, path: [*:0]const u8, paused: bool) bool {
+    var request: Request = .{ .kind = .play_path, .path = @import("std").mem.span(path), .b = @intFromBool(paused) };
     return engine.submit(&request);
 }
 export fn fa_engine_play_source(engine: *Engine, source: ?*const @import("audio_source.zig").Source, seekable: bool, start_ms: u64, seek_ms: u64, duration_ms: u64, paused: bool) bool {
@@ -43,6 +46,33 @@ export fn fa_engine_play_source(engine: *Engine, source: ?*const @import("audio_
 }
 export fn fa_engine_state(engine: *Engine) u32 {
     return engine.state.load(.acquire);
+}
+export fn fa_engine_prepare_source(engine: *Engine, source: ?*const @import("audio_source.zig").Source, seekable: bool, duration_ms: u64) bool {
+    const callbacks = (source orelse return false).*;
+    if (!callbacks.valid()) return false;
+    var request: Request = .{ .kind = .prepare_source, .source = callbacks, .a = @intFromBool(seekable), .duration_ms = duration_ms };
+    return engine.submit(&request);
+}
+export fn fa_engine_prepare_transition_path(engine: *Engine, path: [*:0]const u8, id: u64, hints: ?*const [10]i32) bool {
+    if (id == 0) return false;
+    var request: Request = .{ .kind = .prepare_path, .path = @import("std").mem.span(path), .transition_id = id, .mix_hints = if (hints) |wire| wire.* else null };
+    return engine.submit(&request);
+}
+export fn fa_engine_prepare_transition_source(engine: *Engine, source: ?*const @import("audio_source.zig").Source, seekable: bool, duration_ms: u64, id: u64, hints: ?*const [10]i32) bool {
+    const callbacks = (source orelse return false).*;
+    if (id == 0 or !callbacks.valid()) return false;
+    var request: Request = .{
+        .kind = .prepare_source, .source = callbacks, .a = @intFromBool(seekable), .duration_ms = duration_ms,
+        .transition_id = id, .mix_hints = if (hints) |wire| wire.* else null,
+    };
+    return engine.submit(&request);
+}
+export fn fa_engine_cancel_prepared_transition(engine: *Engine, id: u64) bool {
+    var request: Request = .{ .kind = .cancel_prepared, .transition_id = id };
+    return engine.submit(&request) and request.b != 0;
+}
+export fn fa_engine_presented_transition(engine: *Engine) u64 {
+    return engine.presented_transition.load(.acquire);
 }
 export fn fa_engine_source_failed(engine: *Engine) bool {
     return engine.source_failed.load(.acquire);
@@ -64,9 +94,46 @@ export fn fa_engine_render(engine: *Engine, samples: [*]f32, frames: usize) void
 export fn fa_engine_status(engine: *Engine, output: *@import("engine.zig").Status) void {
     output.* = engine.status();
 }
+export fn fa_engine_presentation_clock(engine: *Engine, output: *@import("graph/clock.zig").Point) bool {
+    output.* = engine.presentationClock() orelse return false;
+    return true;
+}
+export fn fa_engine_separator(engine: *Engine, model: ?*const @import("nodes/separation.zig").Model) bool {
+    var request: Request = .{ .kind = .separator, .separator_model = if (model) |adapter| adapter.* else null };
+    return engine.submit(&request);
+}
+export fn fa_engine_automix_separator(engine: *Engine, lane: u32, model: ?*const @import("nodes/separation.zig").Model) bool {
+    if (lane > 1) return false;
+    var request: Request = .{ .kind = .separator, .a = lane, .b = 1, .separator_model = if (model) |m| m.* else null };
+    return engine.submit(&request);
+}
+export fn fa_engine_sing_pitch(engine: *Engine, semitones: i32) bool {
+    return engine.setSingPitch(semitones);
+}
+export fn fa_engine_stem_gain(engine: *Engine, stem: u32, gain: f32) bool {
+    if (stem >= engine.render_nodes.stems.gain.len or !@import("std").math.isFinite(gain) or gain < 0 or gain > 4) return false;
+    engine.render_nodes.stems.gain[stem].store(@bitCast(gain), .release);
+    return true;
+}
+export fn fa_engine_mix_hints(engine: *Engine, hints: ?*const [8]i32) bool {
+    var request: Request = .{ .kind = .mix_hints, .mix_hints = if (hints) |wire| wire.* ++ [_]i32{ 0, 0 } else null };
+    return engine.submit(&request);
+}
+export fn fa_engine_mix_plan(engine: *Engine, hints: ?*const [9]i32) bool {
+    var request: Request = .{ .kind = .mix_hints, .mix_hints = if (hints) |wire| wire.* ++ [_]i32{0} else null };
+    return engine.submit(&request);
+}
+export fn fa_engine_mix_plan_v2(engine: *Engine, hints: ?*const [10]i32) bool {
+    var request: Request = .{ .kind = .mix_hints, .mix_hints = if (hints) |wire| wire.* else null };
+    return engine.submit(&request);
+}
 /// Additive C ABI: linear output power, not microphone input or decoder lookahead.
-export fn fa_engine_spectrum(engine: *Engine, output: *@import("spectrum.zig").Power) bool {
+export fn fa_engine_spectrum(engine: *Engine, output: *@import("nodes/spectrum.zig").Power) bool {
     output.* = engine.presentedSpectrum();
+    return output.sequence != 0;
+}
+export fn fa_engine_visual_spectrum(engine: *Engine, output: *@import("nodes/spectrum.zig").Power) bool {
+    output.* = engine.visualSpectrum();
     return output.sequence != 0;
 }
 export fn fa_engine_play_fd(engine: *Engine, fd: c_int) bool {
@@ -169,7 +236,7 @@ test "FFmpeg resamples mono WAV to stereo and seeks" {
 
 test "headless playback, pause clock, seek and teardown" {
     const std = @import("std");
-    const c = @import("decoder.zig").c;
+    const c = @import("nodes/decoder.zig").c;
     const engine = try Engine.create(std.testing.allocator, true);
     defer engine.destroy();
     try std.testing.expect(fa_engine_play(engine, "zig/fixtures/tone.wav"));
@@ -211,7 +278,7 @@ const TestSource = struct {
     fn read(context: ?*anyopaque, offset: i64, buffer: [*]u8, count: c_int) callconv(.c) c_int {
         const self: *TestSource = @ptrCast(@alignCast(context.?));
         self.entered.store(true, .release);
-        while (self.blocked and self.cancelled.load(.acquire) == 0) @import("decoder.zig").c.fa_sleep_ms(1);
+        while (self.blocked and self.cancelled.load(.acquire) == 0) @import("nodes/decoder.zig").c.fa_sleep_ms(1);
         if (self.cancelled.load(.acquire) != 0 or offset < 0) return -1;
         if (offset >= self.bytes.len) return 0;
         const start: usize = @intCast(offset);
@@ -235,7 +302,7 @@ const TestSource = struct {
 
 test "source ABI cancels blocked probing on replacement and decodes an unknown-size stream" {
     const std = @import("std");
-    const c = @import("decoder.zig").c;
+    const c = @import("nodes/decoder.zig").c;
     const input = c.fopen("zig/fixtures/tone.wav", "rb") orelse return error.OpenFailed;
     defer _ = c.fclose(input);
     const bytes = try std.testing.allocator.alloc(u8, 256 * 1024);
@@ -287,9 +354,157 @@ test "source ABI cancels blocked probing on replacement and decodes an unknown-s
     try std.testing.expectEqual(@as(u32, 1), positioned.closed.load(.acquire));
 }
 
+test "AutoMix stretches both tracks and promotes the prepared source" {
+    const std = @import("std");
+    const c = @import("nodes/decoder.zig").c;
+    const engine = try Engine.createWithRate(std.testing.allocator, true, 48000);
+    defer engine.destroy();
+    try std.testing.expect(fa_engine_crossfade(engine, 420, true));
+    try std.testing.expect(fa_engine_play(engine, "zig/fixtures/tone.wav"));
+    var pcm: [960]f32 = undefined;
+    for (0..100) |_| {
+        c.fa_sleep_ms(1);
+        engine.render(&pcm);
+        if (engine.status().position_ms > 40) break;
+    }
+    const generation = engine.status().generation;
+    try std.testing.expect(fa_engine_mix_hints(engine, &.{ 12000, -1, 0, -1, 11600, -1, 0, 0 }));
+    try std.testing.expect(fa_engine_add_path(engine, "zig/fixtures/tone.wav"));
+    var last: u64 = 0;
+    for (0..250) |_| {
+        c.fa_sleep_ms(1);
+        engine.render(&pcm);
+        const status = engine.status();
+        if (status.generation != generation) break;
+        try std.testing.expect(status.position_ms >= last);
+        last = status.position_ms;
+    }
+    try std.testing.expect(engine.status().generation != generation);
+    try std.testing.expect(engine.status().position_ms > 250);
+}
+
+test "AutoMix promotes a repeat before EOF and keeps its consumed media position" {
+    try verifyEarlyPromotion(false);
+}
+
+test "a missing separator preserves the explicit pickup and handoff instead of rewinding" {
+    try verifyEarlyPromotion(true);
+}
+
+fn verifyEarlyPromotion(with_vocal_window: bool) !void {
+    const std = @import("std");
+    const c = @import("nodes/decoder.zig").c;
+    const engine = try Engine.createWithRate(std.testing.allocator, true, 48000);
+    defer engine.destroy();
+    try std.testing.expect(fa_engine_crossfade(engine, 420, true));
+    try std.testing.expect(fa_engine_play(engine, "zig/fixtures/tone.wav"));
+    var pcm: [960]f32 = undefined;
+    for (0..100) |_| {
+        c.fa_sleep_ms(1);
+        engine.render(&pcm);
+        if (engine.status().position_ms > 40) break;
+    }
+    const generation = engine.status().generation;
+    if (with_vocal_window) {
+        try std.testing.expect(fa_engine_mix_plan_v2(engine, &.{ 0, -1, -3001, 450, 0, -1, 6500, 90, 720, 200000 }));
+    } else {
+        try std.testing.expect(fa_engine_mix_plan(engine, &.{ 0, -1, 0, 450, 0, -1, 0, 90, 720 }));
+    }
+    try std.testing.expect(fa_engine_add_path(engine, "zig/fixtures/tone.wav"));
+    var last: u64 = 0;
+    for (0..250) |_| {
+        c.fa_sleep_ms(1);
+        engine.render(&pcm);
+        if (engine.status().generation != generation) break;
+        last = engine.status().position_ms;
+    }
+    try std.testing.expect(engine.status().generation != generation);
+    const position = engine.status().position_ms;
+    if (last < 700 or last > 720 or position < 360 or position > 370) {
+        std.debug.print("unexpected handoff: outgoing {d} ms, incoming {d} ms\n", .{ last, position });
+        return error.UnexpectedHandoff;
+    }
+}
+
+test "a previous queue index cannot acknowledge a newly prepared transition" {
+    const std = @import("std");
+    const c = @import("nodes/decoder.zig").c;
+    const engine = try Engine.createWithRate(std.testing.allocator, true, 48000);
+    defer engine.destroy();
+    const path = "zig/fixtures/tone.wav";
+    try std.testing.expect(fa_engine_crossfade(engine, 320, true));
+    try std.testing.expect(fa_engine_play(engine, path));
+    try std.testing.expect(fa_engine_prepare_transition_path(engine, path, 11, &.{ 0, -1, 0, 450, 0, -1, 0, 0, 650, 0 }));
+    var pcm: [960]f32 = undefined;
+    for (0..160) |_| {
+        c.fa_sleep_ms(1);
+        engine.render(&pcm);
+        if (fa_engine_presented_transition(engine) == 11) break;
+    }
+    try std.testing.expectEqual(@as(u64, 11), fa_engine_presented_transition(engine));
+    try std.testing.expect(fa_engine_queue_index(engine) >= 0);
+    try std.testing.expect(fa_engine_prepare_transition_path(engine, path, 22, &.{ 0, -1, 0, 650, 0, -1, 0, 0, 870, 0 }));
+    try std.testing.expect(fa_engine_queue_index(engine) >= 0);
+    try std.testing.expectEqual(@as(u64, 11), fa_engine_presented_transition(engine));
+    try std.testing.expect(!fa_engine_cancel_prepared_transition(engine, 11));
+    for (0..160) |_| {
+        c.fa_sleep_ms(1);
+        engine.render(&pcm);
+        if (fa_engine_presented_transition(engine) == 22) break;
+        try std.testing.expectEqual(@as(u64, 11), fa_engine_presented_transition(engine));
+    }
+    try std.testing.expectEqual(@as(u64, 22), fa_engine_presented_transition(engine));
+    try std.testing.expect(fa_engine_prepare_transition_path(engine, path, 33, null));
+    try std.testing.expect(fa_engine_cancel_prepared_transition(engine, 33));
+    for (0..160) |_| {
+        c.fa_sleep_ms(1);
+        engine.render(&pcm);
+        try std.testing.expectEqual(@as(u64, 22), fa_engine_presented_transition(engine));
+    }
+}
+
+test "crossfade prepares a source asynchronously and promotes it with its consumed position" {
+    const std = @import("std");
+    const c = @import("nodes/decoder.zig").c;
+    const input = c.fopen("zig/fixtures/tone.wav", "rb") orelse return error.OpenFailed;
+    defer _ = c.fclose(input);
+    const bytes = try std.testing.allocator.alloc(u8, 256 * 1024);
+    defer std.testing.allocator.free(bytes);
+    const length = c.fread(bytes.ptr, 1, bytes.len, input);
+    try std.testing.expect(length > 0 and length < bytes.len);
+    var blocked: TestSource = .{ .bytes = "", .blocked = true };
+    var following: TestSource = .{ .bytes = bytes[0..length] };
+    const engine = try Engine.createWithRate(std.testing.allocator, true, 48000);
+    defer engine.destroy();
+    var fade: Request = .{ .kind = .crossfade, .a = 200 };
+    try std.testing.expect(engine.submit(&fade));
+    try std.testing.expect(fa_engine_play(engine, "zig/fixtures/tone.wav"));
+    try std.testing.expect(fa_engine_prepare_source(engine, &blocked.binding(), false, 1000));
+    for (0..100) |_| {
+        if (blocked.entered.load(.acquire)) break;
+        c.fa_sleep_ms(1);
+    }
+    try std.testing.expect(blocked.entered.load(.acquire));
+    try std.testing.expect(fa_engine_clear_queue(engine));
+    try std.testing.expectEqual(@as(u32, 1), blocked.closed.load(.acquire));
+    try std.testing.expect(fa_engine_prepare_source(engine, &following.binding(), false, 1000));
+    const first_generation = engine.status().generation;
+    var pcm: [960]f32 = undefined;
+    for (0..400) |_| {
+        c.fa_sleep_ms(2);
+        engine.render(&pcm);
+        if (engine.status().generation != first_generation) break;
+    }
+    try std.testing.expect(engine.status().generation != first_generation);
+    try std.testing.expect(engine.status().position_ms >= 190);
+    try std.testing.expectEqual(@as(i32, 0), engine.index.load(.acquire));
+    try std.testing.expect(fa_engine_stop(engine));
+    try std.testing.expectEqual(@as(u32, 1), following.closed.load(.acquire));
+}
+
 test "cast remux produces decodable Matroska at requested position" {
     const std = @import("std");
-    const c = @import("decoder.zig").c;
+    const c = @import("nodes/decoder.zig").c;
     const input = c.fopen("zig/fixtures/tone.wav", "rb") orelse return error.OpenFailed;
     defer _ = c.fclose(input);
     const output = c.tmpfile() orelse return error.OpenFailed;
@@ -344,7 +559,7 @@ test "Fabric preserves presentation and rejects stale barriers and invalid contr
 
 test "framed progressive stream decodes, rebases and preserves caller descriptor" {
     const std = @import("std");
-    const c = @import("decoder.zig").c;
+    const c = @import("nodes/decoder.zig").c;
     const file = c.tmpfile() orelse return error.OpenFailed;
     defer _ = c.fclose(file);
     const source = c.fopen("zig/fixtures/tone.wav", "rb") orelse return error.OpenFailed;
@@ -387,7 +602,7 @@ test "framed progressive stream decodes, rebases and preserves caller descriptor
 
 test "blocked progressive open is cancelled by stop" {
     const std = @import("std");
-    const c = @import("decoder.zig").c;
+    const c = @import("nodes/decoder.zig").c;
     const pipes = struct {
         extern "c" fn _pipe(*[2]c_int, c_uint, c_int) c_int;
         extern "c" fn pipe(*[2]c_int) c_int;
@@ -395,8 +610,8 @@ test "blocked progressive open is cancelled by stop" {
     var fds: [2]c_int = undefined;
     const result = if (@import("builtin").os.tag == .windows) pipes._pipe(&fds, 4096, 0x8000) else pipes.pipe(&fds);
     if (result != 0) return error.PipeFailed;
-    defer @import("decoder.zig").close(fds[0]);
-    defer @import("decoder.zig").close(fds[1]);
+    defer @import("nodes/decoder.zig").close(fds[0]);
+    defer @import("nodes/decoder.zig").close(fds[1]);
     const e = try Engine.create(std.testing.allocator, true);
     defer e.destroy();
     var request: Request = .{ .kind = .play_stream, .a = fds[0] };
@@ -460,7 +675,7 @@ test "source announces assets and waits for distinct ready peers before commit" 
     var hash: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash("cover", &hash, .{});
     try source.fulfillAsset("one", hash);
-    const c = @import("decoder.zig").c;
+    const c = @import("nodes/decoder.zig").c;
     const asset_file = c.tmpfile() orelse return error.OpenFailed;
     defer _ = c.fclose(asset_file);
     var epoch: std.atomic.Value(u32) = .init(0);
@@ -485,7 +700,7 @@ test "source announces assets and waits for distinct ready peers before commit" 
 
 test "seek remains available after decoder reaches EOF ahead of playback" {
     const std = @import("std");
-    const c = @import("decoder.zig").c;
+    const c = @import("nodes/decoder.zig").c;
     const e = try Engine.create(std.testing.allocator, true);
     defer e.destroy();
     try std.testing.expect(fa_engine_play(e, "zig/fixtures/tone.wav"));

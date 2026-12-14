@@ -71,7 +71,7 @@ pub const Renderer = struct {
     fn feedbackValue(self: *Renderer) Feedback {
         const snapshot = self.engine.status();
         const states = [_][]const u8{ "stopped", "playing", "paused", "buffering" };
-        const rate = self.engine.render_rate.load(.acquire);
+        const rate = self.engine.rate;
         return .{
             .generation = self.generation,
             .state = states[@min(self.engine.state.load(.acquire), 3)],
@@ -233,7 +233,7 @@ pub const Renderer = struct {
         } };
     }
     pub fn acceptAsset(self: *Renderer, fd: c_int) !void {
-        const decoder = @import("decoder.zig");
+        const decoder = @import("nodes/decoder.zig");
         const owned = try decoder.duplicate(fd);
         defer decoder.close(owned);
         var input: @import("stream.zig").Input = .{ .fd = owned, .epoch = &self.epoch, .expected = 0 };

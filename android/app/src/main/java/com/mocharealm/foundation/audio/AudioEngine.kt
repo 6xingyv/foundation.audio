@@ -27,6 +27,26 @@ object AudioEngine {
      */
     external fun playFd(fd: Int): Boolean
 
+    external fun prepareSource(source: Source, seekable: Boolean, durationMs: Long): Boolean
+    external fun prepareTransitionSource(source: Source, seekable: Boolean, durationMs: Long, id: Long, hints: IntArray?): Boolean
+    external fun prepareTransitionPath(path: String, id: Long, hints: IntArray?): Boolean
+    external fun cancelPreparedTransition(id: Long): Boolean
+    external fun getPresentedTransition(): Long
+
+    interface StemInference {
+        fun infer(input: ByteBuffer, output: ByteBuffer, reset: Boolean): Boolean
+        fun close()
+    }
+
+    external fun setStemSeparator(inference: StemInference?): Boolean
+    external fun setAutoMixSeparator(lane: Int, inference: StemInference?): Boolean
+    external fun setSingPitch(semitones: Int): Boolean
+    external fun setStemGain(stem: Int, gain: Float): Boolean
+    external fun setMixHints(hints: IntArray?): Boolean
+    external fun getPresentationClock(output: ByteBuffer): Boolean
+
+    external fun playPath(path: String, paused: Boolean): Boolean
+
     external fun playSource(
         source: Source,
         seekable: Boolean,
@@ -194,6 +214,23 @@ object AudioEngine {
         return true
     }
     private external fun getSpectrumPowerDirect(buffer:ByteBuffer):Boolean
+
+    /** Three FFT levels followed by the window sequence encoded as raw bits. */
+    fun readVisualSpectrum(output: FloatArray): Boolean {
+        require(output.size >= 4)
+        val buffer = requireNotNull(spectrumBuffer.get())
+        buffer.clear()
+        if (!getVisualSpectrumDirect(buffer)) {
+            output.fill(0f)
+            return false
+        }
+        buffer.rewind()
+        for (index in 0..2) output[index] = buffer.float
+        output[3] = Float.fromBits(buffer.int)
+        return true
+    }
+
+    private external fun getVisualSpectrumDirect(buffer: ByteBuffer): Boolean
 
     /** Read tags and optional embedded cover art without starting playback. */
     external fun extractMetadataFd(fd: Int, tags: MutableMap<String, String>): ByteArray?

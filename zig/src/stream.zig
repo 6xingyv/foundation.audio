@@ -1,5 +1,5 @@
 const std = @import("std");
-const decoder = @import("decoder.zig");
+const decoder = @import("nodes/decoder.zig");
 const c = decoder.c;
 /// Owned descriptor and cancel token kept at a stable address for AVIO.
 pub const Input = struct {

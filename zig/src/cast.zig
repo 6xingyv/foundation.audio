@@ -1,5 +1,5 @@
 const std = @import("std");
-const decoder = @import("decoder.zig");
+const decoder = @import("nodes/decoder.zig");
 const c = decoder.c;
 const U64 = @import("atomic.zig").U64;
 pub const Cast = struct {

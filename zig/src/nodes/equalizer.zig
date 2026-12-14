@@ -1,3 +1,4 @@
+const graph = @import("../graph/graph.zig");
 const std = @import("std");
 
 const frequencies = [_]f32{ 60, 230, 910, 3600, 14000 };
@@ -70,5 +71,30 @@ pub const Equalizer = struct {
         var output = sample * self.headroom;
         for (&self.bands) |*band| output = band.apply(output, channel);
         return output;
+    }
+};
+
+pub const Filter = struct {
+    equalizer: Equalizer = .{},
+    settings: *const std.atomic.Value(u32),
+    equalizer_reset_pending: bool = false,
+
+    pub fn process(self: *Filter, b: graph.Block) void {
+        const settings = self.settings.load(.acquire);
+        self.equalizer.configure(settings, b.format.sample_rate);
+        if (settings == 0) {
+            @memcpy(b.outputs[0], b.inputs[0]);
+            return;
+        }
+        for (b.inputs[0], b.inputs[1], b.outputs[0]) |input, control, *output| {
+            if (control[0] != 0 or self.equalizer_reset_pending) {
+                self.equalizer.reset();
+                self.equalizer_reset_pending = false;
+            }
+            output.* = .{
+                self.equalizer.apply(input[0], 0),
+                self.equalizer.apply(input[1], 1),
+            };
+        }
     }
 };
