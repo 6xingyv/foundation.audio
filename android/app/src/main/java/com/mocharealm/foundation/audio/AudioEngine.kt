@@ -56,12 +56,47 @@ object AudioEngine {
         paused: Boolean,
     ): Boolean
 
+    /**
+     * Opt in only with a process-resident source whose resources remain
+     * valid until Source.close, even after stop or another track.
+     * True transfers ownership; on false the caller must close it.
+     */
+    external fun playRetainedSource(
+        source: Source,
+        seekable: Boolean,
+        startMs: Long,
+        seekMs: Long,
+        durationMs: Long,
+        paused: Boolean,
+    ): Boolean
+
+    /** Same ownership as playRetainedSource, for a prepared transition. */
+    external fun prepareRetainedTransitionSource(
+        source: Source,
+        seekable: Boolean,
+        durationMs: Long,
+        id: Long,
+        hints: IntArray?,
+    ): Boolean
+
     external fun sourceFailed(): Boolean
 
+    /** Callbacks must not synchronously reenter engine control APIs. */
     interface Source {
+        /** Positive byte count, zero at EOF, negative on error. Do not retain [buffer]. */
         fun readAt(offset: Long, buffer: ByteBuffer): Int
+
+        /** Length in bytes, or -1 when unknown. */
         fun getSize(): Long
+
+        /**
+         * May run concurrently with [readAt] or [getSize]. Signal cancellation
+         * and wake them promptly. Must be thread-safe and nonblocking; do not
+         * wait for the read, or acquire a lock held across its blocking I/O.
+         */
         fun cancel()
+
+        /** Resources are released after the outstanding reads have returned. */
         fun close()
     }
 
@@ -167,7 +202,7 @@ object AudioEngine {
 
     /**
      * Provides eighteen native-owned, 16 kHz mono YAMNet windows to [block]. The
-     * direct PCM buffer is valid only for the duration of the callback.
+     * PCM data should be consumed within the callback.
      */
     fun <T> withMusicAnalysisPcm(fd: Int, block: (ByteBuffer) -> T): T? {
         val buffer = decodeMusicAnalysisPcm(fd) ?: return null
@@ -232,51 +267,231 @@ object AudioEngine {
 
     private external fun getVisualSpectrumDirect(buffer: ByteBuffer): Boolean
 
+    enum class OutputLayout(internal val nativeId: Int) {
+        Automatic(0), Mono(1), Stereo(2), Surround51(3), Surround71(4), Surround514(5), Surround714(6),
+    }
+
+    enum class OutputChannel(internal val nativeId: Int) {
+        Unknown(0), Mono(1), FrontLeft(2), FrontRight(3), FrontCenter(4), Lfe(5),
+        BackLeft(6), BackRight(7), FrontLeftOfCenter(8), FrontRightOfCenter(9), BackCenter(10),
+        SideLeft(11), SideRight(12), TopCenter(13), TopFrontLeft(14), TopFrontCenter(15),
+        TopFrontRight(16), TopBackLeft(17), TopBackCenter(18), TopBackRight(19),
+    }
+
+    enum class OutputEncoding { Unknown, Unsigned8, Signed16, Signed24, Signed32, Float32 }
+    enum class OutputDeviceKind { Unknown, Virtual, Speakers, Headphones, Digital, Line }
+    enum class OutputLayoutChoice { Explicit, VerifiedEndpoint, StereoFallback }
+
+    data class OutputPcm(
+        val sampleRate: Int,
+        val channelCount: Int,
+        val encoding: OutputEncoding,
+        /** Null means that positions were not verified for this particular format. */
+        val channelMap: List<OutputChannel>?,
+    )
+
+    data class AdvertisedOutputFormat(val pcm: OutputPcm, val exclusive: Boolean)
+
+    data class OutputInfo(
+        val presentationDelayNs: Long?,
+        val routeGeneration: Long,
+        val deviceKind: OutputDeviceKind,
+        val layoutChoice: OutputLayoutChoice?,
+        val callback: OutputPcm,
+        val backendStream: OutputPcm,
+        val systemMix: OutputPcm?,
+        val verifiedEndpoint: OutputPcm?,
+        /** A known empty list differs from a backend without a capability query. */
+        val advertisedFormats: List<AdvertisedOutputFormat>?,
+        val backendName: String,
+        val deviceName: String,
+    )
+
+    private val outputInfoBuffer = ThreadLocal.withInitial {
+        ByteBuffer.allocateDirect(3840).order(ByteOrder.nativeOrder())
+    }
+
+    /** Snapshot of the negotiated endpoint, or null until initialized/after an unconfirmed route change. */
+    fun outputInfo(): OutputInfo? {
+        val buffer = requireNotNull(outputInfoBuffer.get())
+        if (!outputInfoDirect(buffer)) return null
+        fun pcm(offset: Int): OutputPcm {
+            val count = buffer.getInt(offset + 4)
+            val map = if (buffer.getInt(offset + 12) != 0 && count in 1..32) {
+                List(count) { index ->
+                    OutputChannel.entries.getOrNull(buffer.get(offset + 16 + index).toInt() and 0xff)
+                        ?: OutputChannel.Unknown
+                }
+            } else null
+            return OutputPcm(
+                buffer.getInt(offset),
+                count,
+                OutputEncoding.entries.getOrNull(buffer.getInt(offset + 8)) ?: OutputEncoding.Unknown,
+                map,
+            )
+        }
+        fun name(offset: Int, capacity: Int): String {
+            val bytes = ByteArray(capacity) { buffer.get(offset + it) }
+            val end = bytes.indexOf(0)
+            return String(bytes, 0, if (end >= 0) end else capacity, StandardCharsets.UTF_8)
+        }
+        val flags = buffer.getInt(20)
+        val formatCount = buffer.getInt(24)
+        return OutputInfo(
+            buffer.getLong(0).takeIf { it >= 0L },
+            buffer.getInt(8).toLong() and 0xffff_ffffL,
+            OutputDeviceKind.entries.getOrNull(buffer.getInt(12)) ?: OutputDeviceKind.Unknown,
+            OutputLayoutChoice.entries.getOrNull(buffer.getInt(16)),
+            pcm(32), pcm(80),
+            if (flags and 1 != 0) pcm(128) else null,
+            if (flags and 2 != 0) pcm(176) else null,
+            if (flags and 4 != 0 && formatCount in 0..64) List(formatCount) { index ->
+                val offset = 224 + index * 52
+                AdvertisedOutputFormat(pcm(offset), buffer.getInt(offset + 48) != 0)
+            } else null,
+            name(3552, 32), name(3584, 256),
+        )
+    }
+
+    /** Reopen output on the control thread. Zero rate preserves the existing callback rate. */
+    fun setOutputLayout(layout: OutputLayout, requestedRate: Int = 0): Boolean =
+        setOutputLayoutDirect(layout.nativeId, requestedRate)
+
+    /** Reopen with the explicitly specified PCM order; invalid or unsupported requests fail. */
+    fun setOutputChannels(layout: List<OutputChannel>, requestedRate: Int = 0): Boolean =
+        layout.size in 1..32 && setOutputChannelsDirect(ByteArray(layout.size) { layout[it].nativeId.toByte() }, requestedRate)
+
+    /** A direct buffer containing the offline FAHRIR01 bank, or null to disable. */
+    fun setHeadphoneHrir(bank: ByteBuffer?): Boolean {
+        if (bank != null && !bank.isDirect) return false
+        return setHeadphoneHrirDirect(bank?.slice())
+    }
+
+    /** Select the built-in compact measured HRTF on an approved software-headphone route. */
+    external fun useBuiltinHeadphoneHrir(): Boolean
+
+    /** Prepare the built-in HRIR on a stopped and verified dry AAudio stereo stream.
+     *  Does not authorize a headphone route or enable spatial rendering. */
+    external fun prewarmAndroidHeadphoneHrir(): Boolean
+
+    /** Software binaural room return only. Clamped to 0..1; non-finite or zero disables it. */
+    external fun setRoomTailStrength(strength: Float)
+
+    /**
+     * Prepare the checked offline Annex A.1 coefficients before opening tracks.
+     * Pass a direct buffer, or null to clear. Fails while a decoder borrows them.
+     * Success does not imply that the current stream can render as objects.
+     */
+    fun prepareJocAsset(asset: ByteBuffer?): Boolean {
+        if (asset != null && !asset.isDirect) return false
+        return prepareJocAssetDirect(asset?.slice())
+    }
+
+    private external fun prepareJocAssetDirect(asset: ByteBuffer?): Boolean
+    private external fun outputInfoDirect(output: ByteBuffer): Boolean
+    private external fun setOutputLayoutDirect(layout: Int, requestedRate: Int): Boolean
+    private external fun setOutputChannelsDirect(layout: ByteArray, requestedRate: Int): Boolean
+    private external fun setHeadphoneHrirDirect(bank: ByteBuffer?): Boolean
+
+    /** Legacy capability check; the native stream policy does not reopen or change here. */
+    @Deprecated("Use unspatializedAndroidRouteId() to verify the actual stream")
+    external fun prepareAndroidSoftwareSpatialRoute(enabled: Boolean): Boolean
+
+    /** Actual AAudio device ID only when its stream explicitly opts out of system spatialization. */
+    external fun unspatializedAndroidRouteId(): Int
+
+    /** After the host verifies a media headset, authorize its exact dry
+     *  AAudio device ID without opening or restarting the output device. */
+    external fun configureAndroidHeadphoneRoute(expectedId: Int, external: Boolean): Boolean
+
+    enum class HeadPoseRoute(internal val nativeId: Int) {
+        Unclassified(0),
+        SystemSpatialized(1),
+        SoftwareHeadphones(2),
+    }
+
+    const val HEAD_POSE_CAP_EXTERNAL = 1
+    const val HEAD_POSE_CAP_FRESH = 1 shl 3
+    const val HEAD_POSE_CAP_SOFTWARE_HEADPHONES = 1 shl 4
+
+    /** Returns capability bits after engine initialization. Raw platform headset poses are not assumed. */
+    external fun headPoseCapabilities(): Int
+
+    /** Monotonic epoch for translating external measurement timestamps. */
+    external fun headPoseMonotonicNs(): Long
+
+    /**
+     * Configure after initialization on a non-audio thread. Select SoftwareHeadphones
+     * only when the host confirms a headphone route with OS spatialization disabled.
+     * Unclassified or SystemSpatialized with externalInput=true is rejected.
+     * Reconfigure on route changes; otherwise the renderer uses fixed or stale fallback.
+     */
+    fun configureHeadPose(route: HeadPoseRoute, externalInput: Boolean): Boolean =
+        configureHeadPoseDirect(route.nativeId, externalInput)
+
+    private external fun configureHeadPoseDirect(route: Int, externalInput: Boolean): Boolean
+
+    /** External SOFA head-to-world quaternion (X forward, Y left, Z up), measured in the engine epoch. */
+    external fun pushHeadPose(timestampNs: Long, w: Float, x: Float, y: Float, z: Float): Boolean
+
+    external fun recenterHeadPose(): Boolean
+    external fun clearHeadPose()
+
+
     /** Read tags and optional embedded cover art without starting playback. */
     external fun extractMetadataFd(fd: Int, tags: MutableMap<String, String>): ByteArray?
 
-    /** Decode one native direct metadata buffer within its valid lifetime. */
+    /** Decode metadata; read-only cover views retain their backing memory if kept. */
     fun <T> withExtractedMetadataFd(
         fd: Int,
         block: (tags: Map<String, String>, cover: ByteBuffer?) -> T,
     ): T? {
         val buffer = extractMetadataFdDirect(fd) ?: return null
         return try {
-            buffer.order(ByteOrder.LITTLE_ENDIAN)
-            require(buffer.int == METADATA_MAGIC) { "Invalid metadata wire" }
-            val tagCount = buffer.readCount()
-            val tags = LinkedHashMap<String, String>(tagCount)
-            repeat(tagCount) {
-                tags[buffer.readString()] = buffer.readString()
-            }
-            val coverLength = buffer.readNonNegativeInt()
-            require(coverLength <= buffer.remaining()) { "Truncated metadata cover" }
-            val cover = if (coverLength > 0) {
-                buffer.slice().apply { limit(coverLength) }.asReadOnlyBuffer()
-            } else null
-            block(tags, cover)
-        } catch (_: Exception) {
-            null
+            val metadata = decodeMetadata(buffer) ?: return null
+            block(metadata.tags, metadata.cover)
         } finally {
             releaseMetadataBuffer(buffer)
         }
     }
 
-    private fun ByteBuffer.readCount(): Int = int.also {
-        require(it in 0..1_000_000) { "Invalid metadata count" }
+    private class DecodedMetadata(val tags: Map<String, String>, val cover: ByteBuffer?)
+
+    private fun decodeMetadata(buffer: ByteBuffer): DecodedMetadata? {
+        buffer.order(ByteOrder.LITTLE_ENDIAN)
+        if (buffer.remaining() < 2 * Int.SIZE_BYTES || buffer.int != METADATA_MAGIC) return null
+        val tagCount = buffer.readCount() ?: return null
+        // A cover length and two length fields per key/value pair must fit.
+        val tagBytes = buffer.remaining() - Int.SIZE_BYTES
+        if (tagBytes < 0 || tagCount > tagBytes / (2 * Int.SIZE_BYTES)) return null
+        val tags = LinkedHashMap<String, String>(tagCount)
+        repeat(tagCount) {
+            val key = buffer.readString() ?: return null
+            val value = buffer.readString() ?: return null
+            tags[key] = value
+        }
+        if (buffer.remaining() < Int.SIZE_BYTES) return null
+        val coverLength = buffer.int
+        if (coverLength < 0 || coverLength > buffer.remaining()) return null
+        val cover = if (coverLength > 0) {
+            buffer.slice().apply { limit(coverLength) }.asReadOnlyBuffer()
+        } else null
+        return DecodedMetadata(tags, cover)
     }
 
-    private fun ByteBuffer.readNonNegativeInt(): Int = int.also {
-        require(it >= 0) { "Invalid metadata length" }
-    }
+    private fun ByteBuffer.readCount(): Int? =
+        if (remaining() < Int.SIZE_BYTES) null else int.takeIf { it in 0..1_000_000 }
 
-    private fun ByteBuffer.readString(): String {
-        val length = readCount()
-        require(length <= remaining()) { "Truncated metadata string" }
+    private fun ByteBuffer.readString(): String? {
+        val length = readCount() ?: return null
+        if (length > remaining()) return null
         val value = slice().apply { limit(length) }
         position(position() + length)
         return StandardCharsets.UTF_8.decode(value).toString()
     }
+
+    /** Optional v1 overlap telemetry; allocates no objects on the render thread. */
+    external fun getPresentedOverlapV1(buffer: ByteBuffer): Boolean
 
     private external fun getPlaybackStatusDirect(buffer: ByteBuffer): Boolean
     private external fun extractMetadataFdDirect(fd: Int): ByteBuffer?

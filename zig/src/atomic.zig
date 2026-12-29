@@ -16,6 +16,10 @@ pub const U64 = struct {
     pub fn swap(self: *U64, value: u64, comptime order: std.builtin.AtomicOrder) u64 {
         return if (@sizeOf(usize) == 4) c.fa_atomic_swap64(&self.raw, value) else @atomicRmw(u64, &self.raw, .Xchg, value, order);
     }
+    pub fn compareExchange(self: *U64, expected: u64, value: u64) bool {
+        return if (@sizeOf(usize) == 4) c.fa_atomic_compare_exchange64(&self.raw, expected, value)
+        else @cmpxchgStrong(u64, &self.raw, expected, value, .acq_rel, .acquire) == null;
+    }
     pub fn fetchAdd(self: *U64, value: u64, comptime order: std.builtin.AtomicOrder) u64 {
         return if (@sizeOf(usize) == 4) c.fa_atomic_add64(&self.raw, value) else @atomicRmw(u64, &self.raw, .Add, value, order);
     }

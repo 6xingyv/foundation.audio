@@ -2,7 +2,9 @@ const formats = @import("format.zig");
 const Stereo = formats.Stereo;
 const Format = formats.Format;
 const Layout = formats.Layout;
-const Port = @import("port.zig").Port;
+const ports = @import("port.zig");
+const Port = ports.Port;
+const spatial = @import("../spatial/input.zig");
 
 pub const Block = struct {
     format: Format,
@@ -13,6 +15,19 @@ pub const Block = struct {
     external: []const []const Stereo,
     discontinuity: bool = false,
 };
+
+pub const PcmBlock = struct {
+    sample_rate: u32,
+    first_frame: u64,
+    frames: usize,
+    inputs: []const []const f32,
+    outputs: []const []f32,
+    input_layouts: []const Layout,
+    output_layouts: []const Layout,
+    discontinuity: bool = false,
+};
+
+pub const PcmProcess = *const fn (*anyopaque, PcmBlock) void;
 
 pub const VTable = struct {
     process: *const fn (*anyopaque, Block) void,
@@ -30,7 +45,8 @@ pub const VTable = struct {
 
 pub const Node = struct {
     context: *anyopaque,
-    vtable: *const VTable,
+    vtable: ?*const VTable = null,
+    pcm_process: ?PcmProcess = null,
     inputs: []const Port = &.{},
     outputs: usize = 1,
     latency: usize = 0,
@@ -39,7 +55,11 @@ pub const Node = struct {
     quantum: usize = 0,
     input_layouts: []const Layout = &.{},
     output_layouts: []const Layout = &.{},
-    from_external_clock: bool = false,
+    input_mix: []const ports.Mix = &.{},
+    input_signals: []const ports.Signal = &.{},
+    output_signals: []const ports.Signal = &.{},
+    external_port: ?usize = null,
+    spatial_input: ?spatial.Adapter = null,
 
     pub fn bind(context: anytype, inputs: []const Port, outputs: usize) Node {
         const T = @typeInfo(@TypeOf(context)).pointer.child;
@@ -48,7 +68,47 @@ pub const Node = struct {
             .vtable = VTable.of(T),
             .inputs = inputs,
             .outputs = outputs,
-            .from_external_clock = T == External,
+            .external_port = if (T == External) context.port else null,
+        };
+    }
+
+    pub fn bindSpeakerInput(adapter: *spatial.SpeakerInput, external_port: usize) Node {
+        return bindSpatialInput(adapter, .{ .speakers = adapter }, external_port);
+    }
+
+    pub fn bindBinauralInput(adapter: *spatial.BinauralInput, external_port: usize) Node {
+        return bindSpatialInput(adapter, .{ .binaural = adapter }, external_port);
+    }
+
+    pub fn bindAmbisonicInput(adapter: *spatial.AmbisonicInput, external_port: usize) Node {
+        return bindSpatialInput(adapter, .{ .ambisonics = adapter }, external_port);
+    }
+
+    pub fn bindAmbisonicBinauralInput(adapter: *spatial.AmbisonicBinauralInput, external_port: usize) Node {
+        return bindSpatialInput(adapter, .{ .ambisonic_binaural = adapter }, external_port);
+    }
+
+    fn bindSpatialInput(context: *anyopaque, adapter: spatial.Adapter, external_port: usize) Node {
+        return .{
+            .context = context,
+            .external_port = external_port,
+            .spatial_input = adapter,
+            .output_layouts = @as(*const [1]Layout, @ptrCast(adapter.outputLayout())),
+        };
+    }
+
+    pub fn bindPcm(context: anytype, inputs: []const Port, outputs: usize) Node {
+        const T = @typeInfo(@TypeOf(context)).pointer.child;
+        return .{
+            .context = context,
+            .pcm_process = &struct {
+                fn process(raw: *anyopaque, block: PcmBlock) void {
+                    const node: *T = @ptrCast(@alignCast(raw));
+                    node.process(block);
+                }
+            }.process,
+            .inputs = inputs,
+            .outputs = outputs,
         };
     }
 };

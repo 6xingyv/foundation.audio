@@ -1,0 +1,8 @@
+OpenJOC (chyinan and contributors)
+https://github.com/chyinan/OpenJOC/tree/366fc10a744cb4244b66611d295758832ec3fa19
+Apache License, Version 2.0 (see LICENSE-OpenJOC.txt).
+
+The foundation.audio Zig decoder references the OpenJOC implementation for
+E-AC-3, EMDF, OAMD, scene binding, JOC and QMF interoperability. No OpenJOC
+executable is linked. This source license does not cover independently
+supplied ETSI coefficient data or establish codec patent clearance.

@@ -15,6 +15,7 @@ pub const Cast = struct {
     pub fn open(allocator: std.mem.Allocator, source_fd: c_int, sink_fd: c_int, start_ms: u64) !Cast {
         var source = try decoder.Decoder.openFd(allocator, source_fd, 48000, 2);
         errdefer source.deinit();
+        if (!source.canRemuxSingleStream()) return error.UnsupportedSpatialRemux;
         const sink = try decoder.duplicate(sink_fd);
         return .{ .allocator = allocator, .source = source, .sink = sink, .start_ms = start_ms };
     }

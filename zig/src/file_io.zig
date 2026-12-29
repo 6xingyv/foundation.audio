@@ -9,11 +9,12 @@ pub const File = struct {
     size: i64,
     pub fn read(context: ?*anyopaque, buffer: [*c]u8, count: c_int) callconv(.c) c_int {
         const self: *File = @ptrCast(@alignCast(context.?));
-        const absolute = std.math.add(i64, self.start, self.position) catch return -75;
+        if (count <= 0) return c.FA_AVERROR_EINVAL;
+        const absolute = std.math.add(i64, self.start, self.position) catch return c.FA_AVERROR_EOVERFLOW;
         const result = c.fa_read_at(self.fd, buffer, count, absolute);
-        if (result < 0) return -5;
+        if (result < 0 or result > count) return c.FA_AVERROR_EIO;
         if (result == 0) return c.AVERROR_EOF;
-        self.position += result;
+        self.position = std.math.add(i64, self.position, result) catch return c.FA_AVERROR_EOVERFLOW;
         return result;
     }
     pub fn seek(context: ?*anyopaque, offset: i64, flags: c_int) callconv(.c) i64 {
@@ -23,10 +24,10 @@ pub const File = struct {
             c.SEEK_SET => 0,
             c.SEEK_CUR => self.position,
             c.SEEK_END => self.size,
-            else => return -22,
+            else => return c.FA_AVERROR_EINVAL,
         };
-        const next = std.math.add(i64, base, offset) catch return -75;
-        if (next < 0) return -22;
+        const next = std.math.add(i64, base, offset) catch return c.FA_AVERROR_EOVERFLOW;
+        if (next < 0) return c.FA_AVERROR_EINVAL;
         self.position = next;
         return next;
     }

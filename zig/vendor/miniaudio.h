@@ -20899,7 +20899,13 @@ static ma_result ma_device_audio_thread__default_read_write(ma_device* pDevice)
                         framesToWriteThisIteration = playbackDeviceDataCapInFrames;
                     }
 
+                    #ifdef FA_MINIAUDIO_PLAYBACK_CLOCK
+                    fa_miniaudio_playback_clock(pDevice);
+                    #endif
                     ma_device__read_frames_from_client(pDevice, framesToWriteThisIteration, playbackDeviceData);
+                    #ifdef FA_MINIAUDIO_PLAYBACK_CLOCK
+                    fa_miniaudio_playback_clock(NULL);
+                    #endif
 
                     result = pDevice->pContext->callbacks.onDeviceWrite(pDevice, playbackDeviceData, framesToWriteThisIteration, &framesProcessed);
                     if (result != MA_SUCCESS) {
@@ -22581,6 +22587,12 @@ static HRESULT STDMETHODCALLTYPE ma_IMMNotificationClient_OnPropertyValueChanged
     /*ma_log_postf(ma_device_get_log(pThis->pDevice), MA_LOG_LEVEL_DEBUG, "IMMNotificationClient_OnPropertyValueChanged(pDeviceID=%S)\n", (pDeviceID != NULL) ? pDeviceID : L"(NULL)");*/
 #endif
 
+    #ifdef FA_MINIAUDIO_WASAPI_ROUTE_EVENTS
+    if (key.pid == MA_PKEY_AudioEngine_DeviceFormat.pid &&
+        memcmp(&key.fmtid, &MA_PKEY_AudioEngine_DeviceFormat.fmtid, sizeof(key.fmtid)) == 0) {
+        fa_miniaudio_wasapi_format_changed(pThis->pDevice, pDeviceID);
+    }
+    #endif
     (void)pThis;
     (void)pDeviceID;
     (void)key;
@@ -24490,6 +24502,10 @@ static ma_result ma_device__get_available_frames__wasapi(ma_device* pDevice, ma_
         /* Shared mode. */
         hr = ma_IAudioClient_GetCurrentPadding(pAudioClient, &paddingFramesCount);
         if (FAILED(hr)) {
+            #if defined(FA_MINIAUDIO_WASAPI_ROUTE_EVENTS) && (defined(MA_WIN32_DESKTOP) || defined(MA_WIN32_GDK))
+            if ((ma_ptr)pAudioClient == pDevice->wasapi.pAudioClientPlayback)
+                fa_miniaudio_wasapi_render_error(pDevice, hr);
+            #endif
             return ma_result_from_HRESULT(hr);
         }
 
@@ -24520,6 +24536,9 @@ static ma_result ma_device_reroute__wasapi(ma_device* pDevice, ma_device_type de
     }
 
     ma_log_postf(ma_device_get_log(pDevice), MA_LOG_LEVEL_DEBUG, "=== CHANGING DEVICE ===\n");
+#if defined(FA_MINIAUDIO_DESKTOP_ROUTE_GATE)
+    if (deviceType == ma_device_type_playback) fa_miniaudio_playback_route_will_change(pDevice);
+#endif
 
     result = ma_device_reinit__wasapi(pDevice, deviceType);
     if (result != MA_SUCCESS) {
@@ -24954,10 +24973,18 @@ static ma_result ma_device_write__wasapi(ma_device* pDevice, const void* pFrames
 
             /* If the data buffer has been fully consumed we need to release it. */
             if (pDevice->wasapi.mappedBufferPlaybackLen == pDevice->wasapi.mappedBufferPlaybackCap) {
-                ma_IAudioRenderClient_ReleaseBuffer((ma_IAudioRenderClient*)pDevice->wasapi.pRenderClient, pDevice->wasapi.mappedBufferPlaybackCap, 0);
+                HRESULT hr = ma_IAudioRenderClient_ReleaseBuffer((ma_IAudioRenderClient*)pDevice->wasapi.pRenderClient, pDevice->wasapi.mappedBufferPlaybackCap, 0);
                 pDevice->wasapi.pMappedBufferPlayback   = NULL;
                 pDevice->wasapi.mappedBufferPlaybackCap = 0;
                 pDevice->wasapi.mappedBufferPlaybackLen = 0;
+                #if defined(FA_MINIAUDIO_WASAPI_ROUTE_EVENTS) && (defined(MA_WIN32_DESKTOP) || defined(MA_WIN32_GDK))
+                if (FAILED(hr) && fa_miniaudio_wasapi_render_error(pDevice, hr)) {
+                    result = ma_result_from_HRESULT(hr);
+                    break;
+                }
+                #else
+                (void)hr;
+                #endif
 
                 /*
                 In exclusive mode we need to wait here. Exclusive mode is weird because GetBuffer() never
@@ -24998,6 +25025,9 @@ static ma_result ma_device_write__wasapi(ma_device* pDevice, const void* pFrames
                 } else {
                     /* Some error occurred. We'll need to abort. */
                     ma_log_postf(ma_device_get_log(pDevice), MA_LOG_LEVEL_ERROR, "[WASAPI] Failed to retrieve internal buffer from playback device in preparation for writing to the device. HRESULT = %d. Stopping device.\n", (int)hr);
+                    #if defined(FA_MINIAUDIO_WASAPI_ROUTE_EVENTS) && (defined(MA_WIN32_DESKTOP) || defined(MA_WIN32_GDK))
+                    fa_miniaudio_wasapi_render_error(pDevice, hr);
+                    #endif
                     result = ma_result_from_HRESULT(hr);
                     break;
                 }
@@ -35108,7 +35138,17 @@ static OSStatus ma_on_output__coreaudio(void* pUserData, AudioUnitRenderActionFl
             if (pBufferList->mBuffers[iBuffer].mNumberChannels == pDevice->playback.internalChannels) {
                 ma_uint32 frameCountForThisBuffer = pBufferList->mBuffers[iBuffer].mDataByteSize / ma_get_bytes_per_frame(pDevice->playback.internalFormat, pDevice->playback.internalChannels);
                 if (frameCountForThisBuffer > 0) {
+#if defined(FA_MINIAUDIO_APPLE_HOST_SESSION)
+                    /* AU timestamp is for the first frame of this output buffer; only
+                       represent a single, unambiguous stream. Never label callback arrival as presentation. */
+                    fa_miniaudio_apple_clock(pDevice,
+                        pTimeStamp && (pTimeStamp->mFlags & kAudioTimeStampHostTimeValid) && pBufferList->mNumberBuffers == 1 && frameCountForThisBuffer == frameCount
+                            ? pTimeStamp->mHostTime : 0, 0);
+#endif
                     ma_device_handle_backend_data_callback(pDevice, pBufferList->mBuffers[iBuffer].mData, NULL, frameCountForThisBuffer);
+#if defined(FA_MINIAUDIO_APPLE_HOST_SESSION)
+                    fa_miniaudio_apple_clock(NULL, 0, 0);
+#endif
                 }
 
                 /*a_log_postf(ma_device_get_log(pDevice), MA_LOG_LEVEL_DEBUG, "  frameCount=%d, mNumberChannels=%d, mDataByteSize=%d\n", (int)frameCount, (int)pBufferList->mBuffers[iBuffer].mNumberChannels, (int)pBufferList->mBuffers[iBuffer].mDataByteSize);*/
@@ -35146,7 +35186,17 @@ static OSStatus ma_on_output__coreaudio(void* pUserData, AudioUnitRenderActionFl
                         framesToRead = framesRemaining;
                     }
 
+#if defined(FA_MINIAUDIO_APPLE_HOST_SESSION)
+                    /* AU timestamp is for the first frame of this output buffer; only
+                       represent a single, unambiguous stream. Never label callback arrival as presentation. */
+                    fa_miniaudio_apple_clock(pDevice,
+                        pTimeStamp && (pTimeStamp->mFlags & kAudioTimeStampHostTimeValid) && pBufferList->mNumberBuffers == pDevice->playback.internalChannels && frameCountPerBuffer == frameCount
+                            ? pTimeStamp->mHostTime : 0, frameCountPerBuffer - framesRemaining);
+#endif
                     ma_device_handle_backend_data_callback(pDevice, tempBuffer, NULL, framesToRead);
+#if defined(FA_MINIAUDIO_APPLE_HOST_SESSION)
+                    fa_miniaudio_apple_clock(NULL, 0, 0);
+#endif
 
                     for (iChannel = 0; iChannel < pDevice->playback.internalChannels; ++iChannel) {
                         ppDeinterleavedBuffers[iChannel] = (void*)ma_offset_ptr(pBufferList->mBuffers[iBuffer+iChannel].mData, (frameCountPerBuffer - framesRemaining) * ma_get_bytes_per_sample(pDevice->playback.internalFormat));
@@ -35402,6 +35452,9 @@ static OSStatus ma_default_device_changed__coreaudio(AudioObjectID objectID, UIn
             pDevice = g_ppTrackedDevices_CoreAudio[iDevice];
             if (pDevice->type == deviceType || pDevice->type == ma_device_type_duplex) {
                 if (deviceType == ma_device_type_playback) {
+#if defined(FA_MINIAUDIO_DESKTOP_ROUTE_GATE)
+                    fa_miniaudio_playback_route_will_change(pDevice);
+#endif
                     pDevice->coreaudio.isSwitchingPlaybackDevice = MA_TRUE;
                     reinitResult = ma_device_reinit_internal__coreaudio(pDevice, deviceType, MA_TRUE);
                     pDevice->coreaudio.isSwitchingPlaybackDevice = MA_FALSE;
@@ -36409,7 +36462,11 @@ static ma_result ma_device_init__coreaudio(ma_device* pDevice, const ma_device_c
     differently on non-Desktop Apple platforms.
     */
 #if defined(MA_APPLE_MOBILE)
+    /* Foundation's opted-in iOS host observes route/interruption changes and
+       synchronizes them with its playback worker instead of stopping here. */
+#if !defined(FA_MINIAUDIO_APPLE_HOST_SESSION)
     pDevice->coreaudio.pNotificationHandler = (MA_BRIDGE_RETAINED void*)[[ma_ios_notification_handler alloc] init:pDevice];
+#endif
 #endif
 
     return MA_SUCCESS;
@@ -39434,6 +39491,17 @@ static ma_result ma_create_and_configure_AAudioStreamBuilder__aaudio(ma_context*
 
             ((MA_PFN_AAudioStreamBuilder_setDataCallback)pContext->aaudio.AAudioStreamBuilder_setDataCallback)(pBuilder, ma_stream_data_callback_capture__aaudio, (void*)pDevice);
         } else {
+#ifndef MA_NO_RUNTIME_LINKING
+            /* Foundation owns spatialization for playback, including dry bypass.
+               This builder can outlive preference changes, so do not claim
+               that all content is already spatialized. Leave that flag false. */
+            if (pDevice != NULL) {
+                typedef void (*fa_aaudio_set_spatialization)(ma_AAudioStreamBuilder*, ma_int32);
+                fa_aaudio_set_spatialization set = (fa_aaudio_set_spatialization)ma_dlsym(
+                    ma_context_get_log(pContext), pContext->aaudio.hAAudio, "AAudioStreamBuilder_setSpatializationBehavior");
+                if (set != NULL) set(pBuilder, 2); /* AAUDIO_SPATIALIZATION_BEHAVIOR_NEVER, API 32 */
+            }
+#endif
             if (pConfig->aaudio.usage != ma_aaudio_usage_default && pContext->aaudio.AAudioStreamBuilder_setUsage != NULL) {
                 ((MA_PFN_AAudioStreamBuilder_setUsage)pContext->aaudio.AAudioStreamBuilder_setUsage)(pBuilder, ma_to_usage__aaudio(pConfig->aaudio.usage));
             }

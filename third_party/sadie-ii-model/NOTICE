@@ -1,0 +1,21 @@
+SADIE II Database, D1 / Neumann KU100
+Copyright 2018 The University of York, The Audio Lab.
+Recorded and developed by Cal Armstrong, Lewis Thresh, and Gavin Kearney.
+
+Dataset: https://www.york.ac.uk/sadie-project/database.html
+Data record: https://doi.org/10.5281/zenodo.10886409
+Publication: https://doi.org/10.3390/app8112029
+License: Apache License, Version 2.0 (see LICENSE).
+
+Foundation.audio derived a compact 48 kHz bank and fitted analytic
+fallback parameters from the prepared OpenJOC snapshot. The derived
+bank rotates to SOFA listener coordinates, samples a regular grid,
+crops and fades a shared temporal window, uses one fixed gain for both
+ears and all directions, and quantizes to signed int16. The synthetic
+early reflections are new; original room responses are not included.
+No OpenJOC software is linked for this HRTF.
+Prepared snapshot SHA-256:
+78d048a68f84d34051578c262e401e35baa0e718901f85349afe0232f985d4df
+Packed FAHGRID1 SHA-256:
+336a14b06dfb28de871d5317161183d7abeac9e723d89f18598063dea2afeccc
+Reproduce using tools/pack_compact_ku100.py (offline NumPy only).

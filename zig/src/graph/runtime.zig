@@ -1,5 +1,7 @@
 const std = @import("std");
+const RenderTime = @import("../spatial/head_pose.zig").RenderTime;
 const nodes = @import("node.zig");
+const spatial = @import("../spatial/input.zig");
 const buffers = @import("buffer.zig");
 const formats = @import("format.zig");
 const max_ports = @import("port.zig").max_ports;
@@ -17,56 +19,90 @@ pub const Quantum = struct {
     size: usize,
     cursor: usize = 0,
     start: u64 = 0,
-    input: [max_ports][]Stereo = undefined,
-    output: [max_ports][]Stereo = undefined,
+    input: [max_ports][]f32 = undefined,
+    output: [max_ports][]f32 = undefined,
     ready: bool = false,
     pending_reset: bool = true,
 
-    pub fn init(a: std.mem.Allocator, node: Node) !Quantum {
-        var result = Quantum{ .size = node.quantum };
-        for (result.input[0..node.inputs.len]) |*buffer| buffer.* = try a.alloc(Stereo, node.quantum);
-        for (result.output[0..node.outputs]) |*buffer| buffer.* = try a.alloc(Stereo, node.quantum);
+    pub fn init(a: std.mem.Allocator, size: usize, step: *const Step) !Quantum {
+        var result = Quantum{ .size = size };
+        for (result.input[0..step.input_count], step.input_layouts[0..step.input_count]) |*buffer, *layout| {
+            buffer.* = try a.alloc(f32, size * layout.channels());
+        }
+        for (result.output[0..step.output_count], step.output_layouts[0..step.output_count]) |*buffer, *layout| {
+            buffer.* = try a.alloc(f32, size * layout.channels());
+        }
         return result;
     }
 
-    fn process(self: *Quantum, step: *const Step, b: Block) void {
-        for (0..b.frames) |i| {
-            if (self.cursor == 0) self.start = b.first_frame + i;
-            for (b.inputs, self.input[0..b.inputs.len]) |src, staging| {
-                staging[self.cursor] = src[i];
+    fn process(self: *Quantum, step: *const Step, first: u64, frames: usize, ins: []const []const f32, outs: []const []f32) void {
+        for (0..frames) |i| {
+            if (self.cursor == 0) self.start = first + i;
+            for (ins, self.input[0..step.input_count], step.input_layouts[0..step.input_count]) |source, staging, *layout| {
+                const channels = layout.channels();
+                @memcpy(staging[self.cursor * channels ..][0..channels], source[i * channels ..][0..channels]);
             }
-            for (b.outputs, self.output[0..b.outputs.len]) |out, queued| {
-                out[i] = if (self.ready) queued[self.cursor] else .{ 0, 0 };
+            for (outs, self.output[0..step.output_count], step.output_layouts[0..step.output_count]) |out, queued, *layout| {
+                const channels = layout.channels();
+                const destination = out[i * channels ..][0..channels];
+                if (self.ready) @memcpy(destination, queued[self.cursor * channels ..][0..channels]) else @memset(destination, 0);
             }
             self.cursor += 1;
             if (self.cursor != self.size) continue;
-            var view: [max_ports][]const Stereo = undefined;
-            for (self.input[0..b.inputs.len], view[0..b.inputs.len]) |input, *out| out.* = input;
-            step.vtable.process(step.context, .{
-                .format = b.format,
-                .first_frame = self.start,
-                .frames = self.size,
-                .inputs = view[0..b.inputs.len],
-                .outputs = self.output[0..b.outputs.len],
-                .external = &.{},
-                .discontinuity = self.pending_reset,
-            });
+            var view: [max_ports][]const f32 = undefined;
+            for (self.input[0..ins.len], view[0..ins.len]) |input, *out| out.* = input;
+            step.process(self.start, self.size, view[0..ins.len], self.output[0..outs.len], self.pending_reset, &.{});
             self.cursor = 0;
             self.ready = true;
             self.pending_reset = false;
         }
     }
 };
+
 pub const Step = struct {
     context: *anyopaque,
-    vtable: *const VTable,
+    vtable: ?*const VTable,
+    pcm_process: ?nodes.PcmProcess,
+    external_port: ?usize,
+    spatial_input: ?spatial.Adapter,
     inputs: [max_ports]Input = undefined,
     outputs: [max_ports]usize = undefined,
+    input_layouts: [max_ports]formats.Layout = undefined,
+    output_layouts: [max_ports]formats.Layout = undefined,
     input_count: usize,
     output_count: usize,
     bypass: bool,
     rate: u32,
     quantum: ?Quantum,
+
+    fn process(self: *const Step, first: u64, frames: usize, ins: []const []const f32, outs: []const []f32, discontinuity: bool, external: []const []const Stereo) void {
+        if (self.pcm_process) |pcm_process| {
+            pcm_process(self.context, .{
+                .sample_rate = self.rate,
+                .first_frame = first,
+                .frames = frames,
+                .inputs = ins,
+                .outputs = outs,
+                .input_layouts = self.input_layouts[0..self.input_count],
+                .output_layouts = self.output_layouts[0..self.output_count],
+                .discontinuity = discontinuity,
+            });
+            return;
+        }
+        var input: [max_ports][]const Stereo = undefined;
+        var output: [max_ports][]Stereo = undefined;
+        for (ins, input[0..ins.len]) |samples, *view| view.* = buffers.stereo(samples);
+        for (outs, output[0..outs.len]) |samples, *view| view.* = buffers.stereo(samples);
+        self.vtable.?.process(self.context, .{
+            .format = .{ .sample_rate = self.rate },
+            .first_frame = first,
+            .frames = frames,
+            .inputs = input[0..ins.len],
+            .outputs = output[0..outs.len],
+            .external = external,
+            .discontinuity = discontinuity,
+        });
+    }
 };
 
 pub const Plan = struct {
@@ -77,6 +113,7 @@ pub const Plan = struct {
     slots: []Slot,
     outputs: []Input,
     latency: usize,
+    neutral_inputs: std.StaticBitSet(@import("port.zig").max_ports) = .empty,
     discontinuity: bool = true,
     owned_contexts: [4]?struct { context: *anyopaque, release: *const fn (*anyopaque) void } = @splat(null),
 
@@ -84,10 +121,6 @@ pub const Plan = struct {
         for (self.owned_contexts) |owner| if (owner) |entry| entry.release(entry.context);
         var arena = self.arena;
         arena.deinit();
-    }
-
-    fn buffer(self: *Plan, slot: usize) []Stereo {
-        return self.slots[slot].storage[0..self.slots[slot].frames];
     }
 
     pub fn resetDelays(self: *Plan) void {
@@ -108,38 +141,108 @@ pub const Plan = struct {
     }
 
     pub fn pull(self: *Plan, first_frame: u64, frames: usize, external: []const []const Stereo, outputs: []const []Stereo) void {
+        std.debug.assert(self.format.layout == .stereo);
+        self.pullInternal(first_frame, frames, external, outputs, .stereo, .none, external);
+    }
+
+    /// Ordered, interleaved device-facing PCM; block sizes are always frames.
+    pub fn pullPcm(self: *Plan, first_frame: u64, frames: usize, external: []const []const f32, outputs: []const []f32) void {
+        self.pullInternal(first_frame, frames, external, outputs, .pcm, .none, &.{});
+    }
+
+    /// Named PCM inputs can share a graph with legacy stereo control ports.
+    pub fn pullPcmWithControls(self: *Plan, first_frame: u64, frames: usize, external: []const []const f32, controls: []const []const Stereo, outputs: []const []f32) void {
+        self.pullInternal(first_frame, frames, external, outputs, .pcm, .none, controls);
+    }
+
+    /// Scenes are validated on the producer side and borrowed for the pull.
+    /// Each authored object is rendered before PCM-only downstream stages.
+    pub fn pullSignals(self: *Plan, first_frame: u64, frames: usize, external: []const spatial.Source, outputs: []const []f32) void {
+        self.pullSignalsAt(first_frame, frames, external, outputs, null);
+    }
+
+    /// The optional timestamp is for the first physical output frame, in the
+    /// pose provider's monotonic domain. Compensate the compiled downstream
+    /// graph delay before asking the binaural renderer for a pose.
+    pub fn pullSignalsAt(self: *Plan, first_frame: u64, frames: usize, external: []const spatial.Source, outputs: []const []f32, presentation_ns: ?u64) void {
+        self.pullSignalsWithTime(first_frame, frames, external, outputs, RenderTime.fromPrediction(presentation_ns));
+    }
+
+    pub fn pullSignalsWithTime(self: *Plan, first_frame: u64, frames: usize, external: []const spatial.Source, outputs: []const []f32, time: RenderTime) void {
+        const latency_ns = @as(u64, @intCast(self.latency)) * std.time.ns_per_s / self.format.sample_rate;
+        self.pullInternal(first_frame, frames, external, outputs, .signals, time.advance(latency_ns), &.{});
+    }
+
+    const Io = enum { stereo, pcm, signals };
+
+    fn pullInternal(self: *Plan, first_frame: u64, frames: usize, external: anytype, outputs: anytype, comptime io: Io, time: RenderTime, controls: []const []const Stereo) void {
         std.debug.assert(frames <= block_frames and outputs.len == self.outputs.len);
         for (self.steps) |*step| {
+            if (step.external_port) |port| {
+                const count = frames * step.output_layouts[0].channels();
+                const slot = &self.slots[step.outputs[0]];
+                slot.first_frame = first_frame;
+                if (step.spatial_input) |adapter| {
+                    std.debug.assert(io == .signals);
+                    if (io != .signals) unreachable;
+                    const output = slot.storage[0..count];
+                    switch (adapter) {
+                        .speakers => |input| {
+                            const prepared = external[port].objects;
+                            std.debug.assert(prepared.input == input and prepared.block.frames == frames);
+                            input.renderer.render(prepared.block, &input.routes, output);
+                        },
+                        .binaural => |input| {
+                            const prepared = external[port].binaural;
+                            std.debug.assert(prepared.renderer == input and prepared.block.frames == frames);
+                            input.renderAt(prepared.block, time, self.discontinuity, buffers.stereo(output));
+                        },
+                        .ambisonics => |input| {
+                            const prepared = external[port].ambisonics;
+                            std.debug.assert(prepared.input == input);
+                            input.matrix.decode(output, prepared.planes) catch unreachable;
+                        },
+                        .ambisonic_binaural => |input| {
+                            const prepared = external[port].ambisonic_binaural;
+                            std.debug.assert(prepared.input == input);
+                            input.renderAt(prepared, time, self.discontinuity, buffers.stereo(output));
+                        },
+                    }
+                    slot.samples = output;
+                } else {
+                    const source = switch (io) {
+                        .stereo => buffers.interleaved(external[port]),
+                        .pcm => external[port],
+                        .signals => external[port].pcm,
+                    };
+                    slot.samples = source[0..count];
+                }
+                continue;
+            }
             const first = frameAtRate(first_frame, self.format.sample_rate, step.rate);
             const count: usize = @intCast(frameAtRate(first_frame + frames, self.format.sample_rate, step.rate) - first);
-            var inputs: [max_ports][]const Stereo = undefined;
-            var result: [max_ports][]Stereo = undefined;
+            var inputs: [max_ports][]const f32 = undefined;
+            var result: [max_ports][]f32 = undefined;
             const ins = inputs[0..step.input_count];
             const outs = result[0..step.output_count];
             for (step.inputs[0..step.input_count], ins) |*input, *slice| {
-                slice.* = input.samples(self.buffer(input.slot), count);
+                slice.* = input.samples(self.slots[input.slot], count, first);
             }
-            for (step.outputs[0..step.output_count], outs) |slot, *slice| {
-                self.slots[slot].frames = count;
-                slice.* = self.buffer(slot);
+            for (step.outputs[0..step.output_count], outs, step.output_layouts[0..step.output_count]) |id, *slice, *layout| {
+                const slot = &self.slots[id];
+                slice.* = slot.storage[0 .. count * layout.channels()];
+                slot.samples = slice.*;
+                slot.first_frame = first;
             }
             if (step.bypass) {
-                for (ins, outs) |src, dst| @memcpy(dst, src);
+                for (ins, outs) |source, destination| @memcpy(destination, source);
             } else if (count != 0) {
-                const block: Block = .{
-                    .format = .{ .sample_rate = step.rate, .layout = self.format.layout },
-                    .first_frame = first,
-                    .frames = count,
-                    .inputs = ins,
-                    .outputs = outs,
-                    .external = external,
-                    .discontinuity = self.discontinuity,
-                };
-                if (step.quantum) |*quantum| quantum.process(step, block) else step.vtable.process(step.context, block);
+                if (step.quantum) |*quantum| quantum.process(step, first, count, ins, outs) else step.process(first, count, ins, outs, self.discontinuity, controls);
             }
         }
-        for (self.outputs, outputs) |*sink, dst| {
-            @memcpy(dst[0..frames], sink.samples(self.buffer(sink.slot), frames));
+        for (self.outputs, outputs) |*sink, destination| {
+            const dst = if (io == .stereo) buffers.interleaved(destination) else destination;
+            @memcpy(dst[0 .. frames * sink.channels_out], sink.samples(self.slots[sink.slot], frames, first_frame));
         }
         self.discontinuity = false;
     }

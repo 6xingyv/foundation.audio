@@ -4,6 +4,34 @@ const fft = @import("fft.zig");
 /// Read-only power of the 30–300, 300–3500 and >3500 Hz output bands.
 /// The audio callback owns all filter/window state. Readers only load atomic snapshots.
 pub const Power = extern struct { low: f32 = 0, mid: f32 = 0, high: f32 = 0, sequence: u32 = 0 };
+pub const Demand = struct {
+    const grace_ms = 500;
+    // The zero-initialized value means no request. Encoding now+1 keeps time
+    // zero usable; skipping the wrapping value costs at most one ms.
+    requested: std.atomic.Value(u32) = .init(0),
+
+    pub fn request(self: *Demand, now: u32) void {
+        self.requested.store(if (now == std.math.maxInt(u32)) now else now + 1, .release);
+    }
+
+    pub fn fresh(now: u32, at: u32) bool {
+        const elapsed: i32 = @bitCast(now -% at);
+        // A producer and reader sample "now" separately. A request recorded
+        // after this callback's timestamp is still fresh, not expired.
+        return elapsed > -grace_ms and elapsed < grace_ms;
+    }
+
+    pub fn active(self: *Demand, now: u32) bool {
+        const last = self.requested.load(.acquire);
+        if (last == 0) return false;
+        if (fresh(now, last -% 1)) return true;
+        // Retire expired leases; an ancient timestamp should not become a
+        // new request when the callback's millisecond clock wraps.
+        _ = self.requested.cmpxchgStrong(last, 0, .acq_rel, .acquire);
+        return false;
+    }
+};
+
 pub const OutputSpectrum = struct {
     const Slot = struct {
         sequence: std.atomic.Value(u32) = .init(0),
@@ -12,6 +40,8 @@ pub const OutputSpectrum = struct {
     };
     const default_rate = 48000;
     visual: VisualSpectrum = .{},
+    demand: Demand = .{},
+    active: bool = false,
     rate: u32 = default_rate,
     dc: f32 = @exp(-2.0 * std.math.pi * 30.0 / 48000.0),
     bass: f32 = 1.0 - @exp(-2.0 * std.math.pi * 300.0 / 48000.0),
@@ -28,6 +58,25 @@ pub const OutputSpectrum = struct {
     version: std.atomic.Value(u32) = .init(0),
     power: [3]std.atomic.Value(u32) = .{ .init(0), .init(0), .init(0) },
 
+    pub fn begin(self: *OutputSpectrum, now: u32, playing: bool) bool {
+        const enabled = playing and self.demand.active(now);
+        if (self.active != enabled) self.resetMeter();
+        self.active = enabled;
+        return enabled;
+    }
+
+    pub fn request(self: *OutputSpectrum, now: u32) void {
+        self.demand.request(now);
+    }
+
+    pub fn readRequestedPower(self: *const OutputSpectrum, now: u32, target: u32) Power {
+        const latest = self.version.load(.seq_cst) & ~@as(u32, 1);
+        if (latest == 0) return .{};
+        const last = self.history[(latest / 2) % self.history.len].at.load(.seq_cst);
+        if (!Demand.fresh(now, last)) return .{};
+        return self.readAt(target);
+    }
+
     pub fn configureRate(self: *OutputSpectrum, rate: u32) void {
         if (rate == self.rate) return;
         self.rate = rate;
@@ -39,6 +88,9 @@ pub const OutputSpectrum = struct {
     }
     pub fn reset(self: *OutputSpectrum) void {
         self.visual.reset();
+        self.resetMeter();
+    }
+    fn resetMeter(self: *OutputSpectrum) void {
         self.previous = .{ 0, 0 };
         self.dc_state = .{ 0, 0 };
         self.bass_state = .{ 0, 0 };
@@ -161,7 +213,9 @@ pub const VisualSpectrum = struct {
     slots: [16]Slot = @splat(.{}),
     latest: Word = .init(0),
     cutoff: Word = .init(0),
-    requested: Word = .init(0),
+    demand: Demand = .{},
+    visual_epoch: Word = .init(0),
+    visual_render_epoch: Word = .init(0),
     cursor: usize = 0,
     active: bool = false,
 
@@ -170,9 +224,22 @@ pub const VisualSpectrum = struct {
         self.cutoff.store(self.latest.load(.monotonic), .release);
     }
 
-    pub fn begin(self: *VisualSpectrum, now: u32) bool {
-        const last = self.requested.load(.acquire);
-        const enabled = last != 0 and now -% last < 500;
+    pub fn cancelRequest(self: *VisualSpectrum) void {
+        // Host control lane owns request/cancel order; only render may
+        // discard a partial sample window and publish its cutoff.
+        self.demand.requested.store(0, .release);
+        _ = self.visual_epoch.fetchAdd(1, .release);
+    }
+
+    pub fn begin(self: *VisualSpectrum, now: u32, playing: bool) bool {
+        if (@import("builtin").os.tag == .ios) {
+            const epoch = self.visual_epoch.load(.acquire);
+            if (self.visual_render_epoch.load(.monotonic) != epoch) {
+                self.reset();
+                self.visual_render_epoch.store(epoch, .release);
+            }
+        }
+        const enabled = playing and self.demand.active(now);
         if (!enabled and self.active) self.reset();
         self.active = enabled;
         return enabled;
@@ -194,9 +261,21 @@ pub const VisualSpectrum = struct {
         }
     }
 
+    pub fn request(self: *VisualSpectrum, now: u32) void {
+        self.demand.request(now);
+    }
+
     pub fn read(self: *VisualSpectrum, now: u32, target: u32) Power {
-        self.requested.store(now, .release);
+        self.request(now);
+        return self.readRequestedPower(now, target);
+    }
+
+    pub fn readRequestedPower(self: *const VisualSpectrum, now: u32, target: u32) Power {
+        if (@import("builtin").os.tag == .ios and
+            self.visual_render_epoch.load(.acquire) != self.visual_epoch.load(.acquire)) return .{};
         const latest = self.latest.load(.acquire);
+        const last = self.slots[(latest / 2) % self.slots.len].time.load(.acquire);
+        if (!Demand.fresh(now, last)) return .{};
         const cutoff = self.cutoff.load(.acquire);
         for (0..self.slots.len) |age| {
             const seq = latest -% (2 * @as(u32, @intCast(age)));
@@ -237,9 +316,9 @@ pub const VisualSpectrum = struct {
 
 test "visual spectrum weights FFT shares by overall loudness and selects audible windows" {
     var visual: VisualSpectrum = .{};
-    try std.testing.expect(!visual.begin(100));
+    try std.testing.expect(!visual.begin(100, true));
     _ = visual.read(100, 100);
-    try std.testing.expect(visual.begin(101));
+    try std.testing.expect(visual.begin(101, true));
     for (0..fft.fft_size) |i| {
         const phase = 2 * std.math.pi * @as(f32, @floatFromInt(i)) / fft.fft_size;
         const sample = 0.25 * @sin(phase * 4) + 0.125 * @sin(phase * 40);
@@ -254,6 +333,44 @@ test "visual spectrum weights FFT shares by overall loudness and selects audible
     try std.testing.expect(mixed.high < 0.00001);
     const silent = visual.read(170, 165);
     try std.testing.expect(silent.sequence != mixed.sequence and silent.low == 0 and silent.mid == 0 and silent.high == 0);
-    try std.testing.expect(!visual.begin(700));
+    try std.testing.expect(!visual.begin(700, true));
     try std.testing.expectEqual(@as(u32, 0), visual.read(700, 700).sequence);
+}
+
+test "power and visual spectrum have independent request leases and clear on stop" {
+    var spectrum: OutputSpectrum = .{};
+    try std.testing.expect(!spectrum.begin(0, true));
+    spectrum.request(0);
+    try std.testing.expect(spectrum.begin(0, true));
+    try std.testing.expect(!spectrum.visual.begin(0, true));
+    spectrum.clock_ms = 20;
+    for (0..960) |i| {
+        const phase = 2 * std.math.pi * @as(f32, @floatFromInt(i)) / 480;
+        const value = 0.5 * @sin(phase);
+        spectrum.consume(value, value);
+    }
+    spectrum.request(20);
+    try std.testing.expect(spectrum.readRequestedPower(20, 20).low > 0);
+    _ = spectrum.visual.read(499, 499);
+    try std.testing.expect(!spectrum.begin(520, true));
+    try std.testing.expect(spectrum.visual.begin(520, true));
+    try std.testing.expectEqual(@as(f32, 0), spectrum.readRequestedPower(521, 521).low);
+    try std.testing.expect(!spectrum.visual.begin(522, false));
+    try std.testing.expect(!spectrum.begin(522, false));
+}
+
+test "spectrum demand expires across monotonic timestamp wrap" {
+    var demand: Demand = .{};
+    demand.request(std.math.maxInt(u32));
+    try std.testing.expect(demand.active(0));
+    try std.testing.expect(!demand.active(500));
+    try std.testing.expect(!demand.active(std.math.maxInt(u32)));
+}
+
+test "a request racing ahead of the render timestamp is not expired" {
+    var demand: Demand = .{};
+    demand.request(103);
+    try std.testing.expect(demand.active(100));
+    try std.testing.expect(demand.active(104));
+    try std.testing.expect(!demand.active(603));
 }

@@ -10,10 +10,12 @@ pub const Queue = struct {
     selected: ?usize = null,
     order: std.ArrayList(usize) = .empty,
     cursor: usize = 0,
-    random: std.Random.DefaultPrng = .init(0xc01dcafe),
+    random: std.Random.DefaultPrng,
 
     pub fn init(allocator: std.mem.Allocator) Queue {
-        return .{ .allocator = allocator };
+        var seed: u64 = undefined;
+        std.Io.Threaded.global_single_threaded.io().random(std.mem.asBytes(&seed));
+        return .{ .allocator = allocator, .random = .init(seed) };
     }
     pub fn deinit(self: *Queue) void {
         for (self.entries.items) |entry| switch (entry.item) {
@@ -34,6 +36,9 @@ pub const Queue = struct {
         self.entries.items[self.entries.items.len - 1].transition_id = transition_id;
     }
     pub fn add(self: *Queue, item: Item) !void {
+        // Reserve before changing the entries/order or advancing the RNG.
+        const size = try std.math.add(usize, self.entries.items.len, 1);
+        try self.order.ensureTotalCapacity(self.allocator, size);
         try self.entries.append(self.allocator, .{ .item = item });
         self.order.clearRetainingCapacity();
     }
@@ -60,24 +65,37 @@ pub const Queue = struct {
         self.entries.items[index].gain_db = if (std.math.isFinite(gain)) std.math.clamp(gain, -60, 24) else null;
         return true;
     }
-    fn shuffle(self: *Queue) !void {
-        self.order.clearRetainingCapacity();
-        if (self.selected) |index| try self.order.append(self.allocator, index);
-        for (0..self.entries.items.len) |index| {
-            if (self.selected == null or index != self.selected.?) try self.order.append(self.allocator, index);
-        }
-        self.random.random().shuffle(usize, self.order.items[if (self.selected != null) @as(usize, 1) else 0..]);
-        self.cursor = 0;
+    fn drawFirst(self: *const Queue, prng: *std.Random.DefaultPrng) usize {
+        const excluded = self.selected;
+        const n = self.entries.items.len;
+        if (n == 1) return 0;
+        const pick = prng.random().uintLessThan(usize, n - @intFromBool(excluded != null));
+        return if (excluded == null or pick < excluded.?) pick else pick + 1;
     }
-    pub fn peek(self: *Queue, mode: Mode) !?usize {
+    fn shuffle(self: *Queue) void {
+        const n = self.entries.items.len;
+        self.order.clearRetainingCapacity();
+        self.cursor = 0;
+        if (n == 0) return;
+        const first = self.drawFirst(&self.random);
+        if (self.selected) |index| self.order.appendAssumeCapacity(index);
+        if (self.selected != first) self.order.appendAssumeCapacity(first);
+        const fixed = self.order.items.len;
+        for (0..n) |index| {
+            if (index != first and self.selected != index) self.order.appendAssumeCapacity(index);
+        }
+        self.random.random().shuffle(usize, self.order.items[fixed..]);
+    }
+    pub fn peek(self: *const Queue, mode: Mode) !?usize {
         const n = self.entries.items.len;
         if (n == 0) return null;
         if (mode == .shuffle) {
-            if (self.order.items.len != n) try self.shuffle();
-            if (self.selected == null) return self.order.items[0];
-            if (n == 1) return self.selected;
-            if (self.cursor + 1 == n) try self.shuffle();
-            return self.order.items[self.cursor + 1];
+            if (n == 1) return 0;
+            if (self.order.items.len != n or self.cursor + 1 == n) {
+                var copy = self.random;
+                return self.drawFirst(&copy);
+            }
+            return self.order.items[if (self.selected == null) 0 else self.cursor + 1];
         }
         const current = self.selected orelse return 0;
         return switch (mode) {
@@ -92,35 +110,50 @@ pub const Queue = struct {
         self.commit(index, mode);
         return index;
     }
-    pub fn previous(self: *Queue, mode: Mode) !?usize {
+    pub fn peekPrevious(self: *const Queue, mode: Mode) ?usize {
         const n = self.entries.items.len;
         if (n == 0) return null;
-        const current = self.selected orelse {
-            self.commit(0, mode);
-            return 0;
-        };
-        const index: usize = switch (mode) {
-            .once => if (current > 0) current - 1 else return null,
+        const current = self.selected orelse return 0;
+        return switch (mode) {
+            .once => if (current > 0) current - 1 else null,
             .single_loop => current,
             .list_loop => (current + n - 1) % n,
             .shuffle => blk: {
-                if (self.order.items.len != n) try self.shuffle();
-                break :blk self.order.items[(self.cursor + n - 1) % n];
+                if (self.order.items.len == n)
+                    break :blk self.order.items[(self.cursor + n - 1) % n];
+                var copy = self.random;
+                break :blk self.drawFirst(&copy);
             },
         };
-        self.commit(index, mode);
+    }
+    pub fn previous(self: *Queue, mode: Mode) !?usize {
+        const index = self.peekPrevious(mode) orelse return null;
+        self.commitPrevious(index, mode);
         return index;
     }
     pub fn commit(self: *Queue, index: usize, mode: Mode) void {
-        self.selected = index;
+        self.commitDirection(index, mode, false);
+    }
+    pub fn commitPrevious(self: *Queue, index: usize, mode: Mode) void {
+        self.commitDirection(index, mode, true);
+    }
+    fn commitDirection(self: *Queue, index: usize, mode: Mode, previous_item: bool) void {
         if (mode == .shuffle) {
+            if (self.order.items.len != self.entries.items.len or
+                (!previous_item and index != self.selected and self.cursor + 1 == self.order.items.len and
+                    (self.peek(.shuffle) catch unreachable) == index))
+                self.shuffle();
+            self.selected = index;
             for (self.order.items, 0..) |item, cursor| {
                 if (item == index) {
                     self.cursor = cursor;
                     break;
                 }
             }
-        } else self.order.clearRetainingCapacity();
+        } else {
+            self.selected = index;
+            self.order.clearRetainingCapacity();
+        }
     }
 };
 

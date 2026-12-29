@@ -10,6 +10,7 @@ const Frame = struct {
     bed: Stereo = @splat(0),
     control: Stereo = @splat(0),
     loop_ms: f32 = 0,
+    identity: f32 = 0,
     valid: bool = false,
 };
 
@@ -28,6 +29,7 @@ pub const Lane = struct {
     tracking: bool = false,
     drum_loop: []Stereo,
     loop_frame: usize = 0,
+    identity: f32 = 0,
 
     pub fn create(a: std.mem.Allocator, rate: u32, channel: usize) !*Lane {
         const self = try a.create(Lane);
@@ -54,7 +56,7 @@ pub const Lane = struct {
         return self.samples[@intCast(stamp & (self.samples.len - 1))];
     }
 
-    fn alignment(self: *const Lane, expected: u64, reference: u64) u64 {
+    fn alignment(self: *const Lane, expected: u64, reference: u64, identity: f32) u64 {
         const radius = self.hop / 4;
         var candidate = expected -| radius;
         var best = expected;
@@ -67,8 +69,11 @@ pub const Lane = struct {
             const stride = @max(1, self.hop / 20);
             var i: usize = 0;
             while (i < self.hop) : (i += stride) {
-                const x = self.at(reference + i).bed;
-                const y = self.at(candidate + i).bed;
+                const lead = self.at(reference + i);
+                const next = self.at(candidate + i);
+                if (lead.identity != identity or next.identity != identity) continue;
+                const x = lead.bed;
+                const y = next.bed;
                 dot += x[0] * y[0] + x[1] * y[1];
                 source += x[0] * x[0] + x[1] * x[1];
                 target += y[0] * y[0] + y[1] * y[1];
@@ -100,6 +105,7 @@ pub const Lane = struct {
                 .stems = .{ drum, bass, other },
                 .bed = .{ drum[0] + bass[0] + other[0], drum[1] + bass[1] + other[1] },
                 .valid = b.inputs[5][i][0] > 0.9,
+                .identity = if (b.inputs.len > 9) b.inputs[9][i][self.channel] else 0,
             };
             self.written += 1;
             self.samples[@intCast((self.written - 1) & (self.samples.len - 1))].loop_ms = b.inputs[8][i][1];
@@ -109,6 +115,11 @@ pub const Lane = struct {
             }
             const nominal = self.written - self.delay - 1;
             const sample = self.at(nominal);
+            if (self.identity != sample.identity) {
+                self.identity = sample.identity;
+                self.tracking = false;
+                self.loop_frame = 0;
+            }
             // Controls are read at the current graph stamp. The mixer will see
             // the same controls delayed by the lane's reported latency.
             const stored = self.control(nominal, b.inputs[6][i], b.inputs[7][i][self.channel]);
@@ -125,12 +136,12 @@ pub const Lane = struct {
                 if (self.phase == self.hop) {
                     self.previous = self.grain;
                     const expected: u64 = @intCast(@max(0, @as(i64, @intCast(nominal)) + @as(i64, @intFromFloat(offset_ms * samples_per_ms))));
-                    self.grain = self.alignment(expected, self.previous + self.hop);
+                    self.grain = self.alignment(expected, self.previous + self.hop, sample.identity);
                     self.phase = 0;
                 }
                 const old = self.at(self.previous + self.hop + self.phase);
                 const new = self.at(self.grain + self.phase);
-                if (sample.valid and old.valid and new.valid) {
+                if (sample.valid and old.valid and new.valid and old.identity == sample.identity and new.identity == sample.identity) {
                     const fade = dsp.smoothProgress(@as(f32, @floatFromInt(self.phase)) / @as(f32, @floatFromInt(self.hop)));
                     const wet = dsp.smoothProgress(@min(@min(mix, 1 - mix) * 10, @abs(offset_ms) * 0.5));
                     for (&stems, old.stems, new.stems, sample.stems) |*out, x, y, original| {

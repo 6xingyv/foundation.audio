@@ -2,19 +2,10 @@ import java.io.File
 import java.util.Properties
 import javax.inject.Inject
 import org.gradle.api.DefaultTask
-import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DirectoryProperty
-import org.gradle.api.file.FileSystemOperations
-import org.gradle.api.provider.ListProperty
-import org.gradle.api.provider.MapProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.Input
-import org.gradle.api.tasks.InputDirectory
-import org.gradle.api.tasks.InputFiles
-import org.gradle.api.tasks.Internal
 import org.gradle.api.tasks.OutputDirectory
-import org.gradle.api.tasks.PathSensitive
-import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.TaskAction
 import org.gradle.process.ExecOperations
 
@@ -22,7 +13,7 @@ import org.gradle.process.ExecOperations
  * Android native build for foundation.audio.
  *
  * FFmpeg is compiled with the
- * Linux NDK in a WSL-native ext4 workspace. Only the installed FFmpeg archives
+ * Linux NDK in a WSL-native ext4 workspace. Only the installed FFmpeg files
  * are copied back to the checkout for Zig to link libjni_bridge.so.
  */
 
@@ -76,7 +67,11 @@ val wslWorkRoot = if (isWindowsHost) {
         )
     }
 } else {
-    configuredWslWorkRoot
+    when {
+        configuredWslWorkRoot == "~" -> System.getProperty("user.home")
+        configuredWslWorkRoot.startsWith("~/") -> File(System.getProperty("user.home"), configuredWslWorkRoot.removePrefix("~/")).absolutePath
+        else -> File(configuredWslWorkRoot).absolutePath
+    }
 }
 
 fun windowsToWsl(file: File): String =
@@ -94,14 +89,6 @@ fun linuxSdkPath(): String {
         ?: System.getenv("ANDROID_SDK_ROOT")
         ?: System.getenv("ANDROID_HOME")
         ?: error("Android SDK not found")
-}
-
-fun hostSdkPath(): File {
-    val configured = localProperty("sdk.dir")
-        ?: System.getenv("ANDROID_SDK_ROOT")
-        ?: System.getenv("ANDROID_HOME")
-        ?: error("Set sdk.dir in local.properties")
-    return File(configured)
 }
 
 abstract class WslScriptTask @Inject constructor(
@@ -179,7 +166,7 @@ val ffmpegAbis = listOf(
 )
 
 val enabledDecoders = listOf(
-    "aac", "aac_fixed", "ac3", "eac3", "alac", "flac", "mp3", "mp3float",
+    "aac", "aac_fixed", "ac3", "eac3", "truehd", "mlp", "alac", "flac", "mp3", "mp3float",
     "vorbis", "opus", "wmav1", "wmav2", "wmapro", "wmalossless", "ape",
     "wavpack", "tta", "tak", "dsd_lsbf", "dsd_lsbf_planar", "dsd_msbf",
     "dsd_msbf_planar", "adpcm_ima_wav", "adpcm_ima_qt", "adpcm_ms",
@@ -230,9 +217,14 @@ val commonConfigureFlags = listOf(
     "--enable-demuxer=tta",
     "--enable-demuxer=wv",
     "--enable-demuxer=matroska",
+    "--enable-demuxer=eac3",
+    "--enable-demuxer=truehd",
+    "--enable-demuxer=mlp",
+    "--enable-demuxer=iamf",
     "--enable-parser=aac",
     "--enable-parser=aac_latm",
     "--enable-parser=ac3",
+    "--enable-parser=mlp",
     "--enable-parser=flac",
     "--enable-parser=mpegaudio",
     "--enable-parser=opus",
@@ -244,44 +236,44 @@ val commonConfigureFlags = listOf(
 
 fun shellQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
 
-val ffmpegSource = rootProject.file("third_party/ffmpeg")
-val ffmpegCommit = providers.exec {
-    commandLine("git", "-C", ffmpegSource.absolutePath, "rev-parse", "HEAD")
-}.standardOutput.asText.map { it.trim() }
-
-val ffmpegOutput = layout.projectDirectory.dir("ffmpeg-android-shared")
-val jniOutput = layout.projectDirectory.dir("jniLibs")
+// Snapshot tracked working files (including edits), independent of the developer's index.
+val ffmpegRevision = providers.exec {
+    commandLine(localProperty("python.executable") ?: if (isWindowsHost) "py" else "python3", "-B", "tools/ffmpeg_worktree.py")
+}.standardOutput.asText.get().trim().split(" ")
+require(ffmpegRevision.size == 2 && ffmpegRevision.all { it.matches(Regex("[0-9a-f]{40}")) })
+val sourceCommit = ffmpegRevision[0]
+val sourceTree = ffmpegRevision[1]
+val sourceArchive = rootProject.file("build/ffmpeg-worktree/$sourceTree.tar.gz")
+val ffmpegOutput = rootProject.file(localProperty("ffmpeg.android.dir") ?: "ffmpeg-android-shared")
 val markerRoot = layout.buildDirectory.dir("wsl-markers")
-val wslSource = "$wslWorkRoot/ffmpeg"
-val wslBuildRoot = "$wslWorkRoot/build-shared"
-val wslInstallRoot = "$wslWorkRoot/install-shared"
-val linuxNdk = "${linuxSdkPath()}/ndk/$androidNdkVersion"
+val sourceCache = "$wslWorkRoot/worktree-$sourceTree"
+val wslSource = "$sourceCache/source"
+val wslBuildRoot = "$sourceCache/build"
+val wslInstallRoot = "$sourceCache/install"
+val linuxNdk = if (isWindowsHost) "${linuxSdkPath()}/ndk/$androidNdkVersion"
+else localProperty("ndk.dir") ?: System.getenv("ANDROID_NDK_HOME") ?: "${linuxSdkPath()}/ndk/$androidNdkVersion"
 val linuxToolchain = "$linuxNdk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+
+fun pathForBuild(file: File) = if (isWindowsHost) windowsToWsl(file) else file.absolutePath
 
 val syncFfmpegWslSource = tasks.register<WslScriptTask>("syncFfmpegWslSource") {
     group = "build"
-    description = "Sync the pinned FFmpeg submodule commit into the WSL ext4 workspace"
+    description = "Stage the FFmpeg working tree"
     distro.set(wslDistro)
     outputDirectory.set(markerRoot.map { it.dir("ffmpeg-source") })
-    script.set(ffmpegCommit.map { commit ->
-        val origin = if (isWindowsHost) windowsToWsl(ffmpegSource) else ffmpegSource.absolutePath
-        val marker = if (isWindowsHost) {
-            windowsToWsl(markerRoot.get().dir("ffmpeg-source").asFile)
-        } else {
-            markerRoot.get().dir("ffmpeg-source").asFile.absolutePath
-        }
+    // The WSL/Linux source cache is not tracked by Gradle. Check the gitlink
+    // and the (potentially cleared) external stage each time.
+    outputs.upToDateWhen { false }
+    val archive = shellQuote(pathForBuild(sourceArchive))
+    val marker = shellQuote(pathForBuild(markerRoot.get().dir("ffmpeg-source").file("commit").asFile))
+    script.set(
         """
         set -e
-        mkdir -p ${shellQuote(wslWorkRoot)}
-        if [ ! -d ${shellQuote("$wslSource/.git")} ]; then
-            git clone --no-checkout ${shellQuote(origin)} ${shellQuote(wslSource)}
-        fi
-        git -C ${shellQuote(wslSource)} fetch origin ${shellQuote(commit)}
-        git -C ${shellQuote(wslSource)} checkout --force ${shellQuote(commit)}
-        mkdir -p ${shellQuote(marker)}
-        printf '%s\n' ${shellQuote(commit)} > ${shellQuote("$marker/commit")}
-        """.trimIndent()
-    })
+        mkdir -p ${shellQuote(wslSource)}
+        tar -xzf $archive --strip-components=1 -C ${shellQuote(wslSource)}
+        printf '%s %s\n' ${shellQuote(sourceCommit)} ${shellQuote(sourceTree)} > $marker
+        """.trimIndent(),
+    )
 }
 
 val ffmpegBuildTasks = ffmpegAbis.map { target ->
@@ -294,13 +286,9 @@ val ffmpegBuildTasks = ffmpegAbis.map { target ->
         description = "Build FFmpeg for ${target.abi} in the WSL ext4 workspace"
         dependsOn(syncFfmpegWslSource)
         distro.set(wslDistro)
-        outputDirectory.set(ffmpegOutput.dir(target.abi))
+        outputDirectory.set(File(ffmpegOutput, target.abi))
 
-        val windowsInstall = if (isWindowsHost) {
-            windowsToWsl(ffmpegOutput.dir(target.abi).asFile)
-        } else {
-            ffmpegOutput.dir(target.abi).asFile.absolutePath
-        }
+        val hostInstall = pathForBuild(File(ffmpegOutput, target.abi))
         val flags = commonConfigureFlags.joinToString("\n") { "    ${shellQuote(it)}" }
         val optionalFlags = buildString {
             target.extraCFlags?.let {
@@ -350,10 +338,10 @@ val ffmpegBuildTasks = ffmpegAbis.map { target ->
             cp ${shellQuote("$wslSource/LICENSE.md")} "${'$'}install_dir/licenses/"
             cp ffbuild/config.mak "${'$'}install_dir/licenses/config-${target.abi}.mak"
             printf '%s\n' "${'$'}{configure_flags[@]}" > "${'$'}install_dir/licenses/configure-${target.abi}.txt"
-            git -C ${shellQuote(wslSource)} rev-parse HEAD > "${'$'}install_dir/licenses/source-commit.txt"
-            git -C ${shellQuote(wslSource)} diff --binary HEAD > "${'$'}install_dir/licenses/changes.diff"
-            mkdir -p ${shellQuote(windowsInstall)}
-            rsync -a --delete "${'$'}install_dir/" ${shellQuote("$windowsInstall/")}
+            printf '%s\n' ${shellQuote(sourceCommit)} > "${'$'}install_dir/licenses/source-commit.txt"
+            printf '%s\n' ${shellQuote(sourceTree)} > "${'$'}install_dir/licenses/source-tree.txt"
+            mkdir -p ${shellQuote(hostInstall)}
+            cp -a "${'$'}install_dir/." ${shellQuote(hostInstall)}
             """.trimIndent(),
         )
     }

@@ -1,0 +1,93 @@
+--- a/libavcodec/ac3dec.c
++++ b/libavcodec/ac3dec.c
+@@ -159,7 +159,7 @@
+ /**
+  * Common function to parse AC-3 or E-AC-3 frame header
+  */
+-static int parse_frame_header(AC3DecodeContext *s)
++static int parse_frame_header(AC3DecodeContext *s, int *joc_bsi_end)
+ {
+     AC3HeaderInfo hdr;
+     int err;
+@@ -168,6 +168,9 @@
+     if (err)
+         return err;
+ 
++    if (hdr.bitstream_id == 16 && hdr.eac3_extension_type_a)
++        *joc_bsi_end = get_bits_count(&s->gbc);
++
+     /* get decoding parameters from header info */
+     s->bit_alloc_params.sr_code     = hdr.sr_code;
+     s->bitstream_id                 = hdr.bitstream_id;
+@@ -947,7 +950,7 @@
+ /**
+  * Decode a single audio block from the AC-3 bitstream.
+  */
+-static int decode_audio_block(AC3DecodeContext *s, int blk, int offset)
++static int decode_audio_block(AC3DecodeContext *s, int blk, int offset, unsigned *skip_span)
+ {
+     int fbw_channels = s->fbw_channels;
+     int channel_mode = s->channel_mode;
+@@ -1256,6 +1259,9 @@
+     /* unused dummy data */
+     if (s->skip_syntax && get_bits1(gbc)) {
+         int skipl = get_bits(gbc, 9);
++        const int start = get_bits_count(gbc);
++        if (skipl && start >= 9 && start + 8 * skipl <= 8 * s->frame_size - 32)
++            *skip_span = ((unsigned)start << 9) | skipl;
+         skip_bits_long(gbc, 8 * skipl);
+     }
+ 
+@@ -1350,6 +1356,8 @@
+     AC3DecodeContext *s = avctx->priv_data;
+     int blk, ch, err, offset, ret;
+     int i;
++    int joc_bsi_end = 0;
++    unsigned skip_spans[6] = { 0 };
+     int skip = 0, got_independent_frame = 0;
+     const uint8_t *channel_map;
+     uint8_t extended_channel_map[EAC3_MAX_CHANNELS];
+@@ -1389,7 +1397,7 @@
+         return ret;
+ 
+     /* parse the syncinfo */
+-    err = parse_frame_header(s);
++    err = parse_frame_header(s, &joc_bsi_end);
+ 
+     if (err) {
+         switch (err) {
+@@ -1521,7 +1529,7 @@
+             s->outptr[channel_map[ch]] = s->output_buffer[ch + offset];
+     }
+     for (blk = 0; blk < s->num_blocks; blk++) {
+-        if (!err && decode_audio_block(s, blk, offset)) {
++        if (!err && decode_audio_block(s, blk, offset, &skip_spans[blk])) {
+             av_log(avctx, AV_LOG_ERROR, "error decoding the audio block\n");
+             err = 1;
+         }
+@@ -1718,6 +1726,25 @@
+             downmix_info->lfe_mix_level       = 0.0; // -inf dB
+     }
+ 
++    /* Modified 2026-12-15 for foundation.audio: verified frame-local E-AC-3 audio-block skip spans.
++     * Publish only for one complete independent frame, not concealment, dependent
++     * substreams, byte-swapped input, or a packet containing padding. Each
++     * word packs (bit offset << 9) | byte length; zero means absent. */
++    if (!err && joc_bsi_end && s->eac3 && s->frame_type == EAC3_FRAME_TYPE_INDEPENDENT &&
++        s->num_blocks == 6 && full_buf_size == s->frame_size &&
++        avpkt->data[0] == 0x0b && avpkt->data[1] == 0x77 &&
++        (skip_spans[0] | skip_spans[1] | skip_spans[2] |
++         skip_spans[3] | skip_spans[4] | skip_spans[5])) {
++        char spans[64];
++        snprintf(spans, sizeof(spans), "%x:%x:%x:%x:%x:%x:%x",
++                 (unsigned)joc_bsi_end,
++                 skip_spans[0], skip_spans[1], skip_spans[2],
++                 skip_spans[3], skip_spans[4], skip_spans[5]);
++        ret = av_dict_set(&frame->metadata, "mocharealm.eac3.skip.v1", spans, 0);
++        if (ret < 0)
++            return ret;
++    }
++
+     *got_frame_ptr = 1;
+ 
+     if (!s->superframe_size)

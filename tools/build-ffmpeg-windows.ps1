@@ -12,19 +12,15 @@ if ((& $Zig version).Trim() -ne $version) { throw "Expected Zig $version" }
 foreach ($tool in @('usr/bin/bash.exe','usr/bin/make.exe','ucrt64/bin/ar.exe','ucrt64/bin/windres.exe')) {
     if (-not (Test-Path -LiteralPath "$MsysRoot/$tool")) { throw "Missing $tool. In MSYS2 install: make diffutils pkgconf mingw-w64-ucrt-x86_64-binutils" }
 }
-$sourceRepo = "$repo/third_party/ffmpeg"
-$commit = (& git -C $sourceRepo rev-parse HEAD).Trim()
-if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-f]{40}$') { throw 'FFmpeg submodule is missing' }
-$source = "$repo/build/ffmpeg-source-$commit"
-$build = "$repo/build/ffmpeg-windows"
+$revision = & py -B "$PSScriptRoot/ffmpeg_worktree.py"
+if ($LASTEXITCODE -ne 0 -or $revision -notmatch '^([0-9a-f]{40}) ([0-9a-f]{40})$') { throw 'FFmpeg worktree export failed' }
+$commit, $tree = $revision.Split(' ')
+$source = "$repo/build/ffmpeg-source-$tree"
+$build = "$repo/build/ffmpeg-windows-$tree"
 $prefix = "$repo/ffmpeg-windows-shared"
 New-Item -ItemType Directory -Force -Path $source,$build,$prefix | Out-Null
-if (-not (Test-Path -LiteralPath "$source/configure")) {
-    & git -C $sourceRepo archive --format=tar "--output=$build/source.tar" $commit
-    if ($LASTEXITCODE -ne 0) { throw 'git archive failed' }
-    & tar -xf "$build/source.tar" -C $source
-    if ($LASTEXITCODE -ne 0) { throw 'source extraction failed' }
-}
+& tar -xf "$repo/build/ffmpeg-worktree/$tree.tar.gz" --strip-components=1 -C $source
+if ($LASTEXITCODE -ne 0) { throw 'source extraction failed' }
 $config = Get-Content -LiteralPath "$PSScriptRoot/ffmpeg-audio-config.json" -Raw | ConvertFrom-Json
 $flags = @($config.flags) + @($config.decoders | ForEach-Object { "--enable-decoder=$_" })
 [IO.File]::WriteAllText("$build/configure-flags.txt", (($flags -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
@@ -64,5 +60,5 @@ cp configure-flags.txt "$prefix/licenses/configure-windows-x86_64.txt"
 & "$MsysRoot/usr/bin/bash.exe" "$build/build.sh" $source $build $prefix $Zig $Jobs
 if ($LASTEXITCODE -ne 0) { throw 'FFmpeg Windows shared build failed' }
 [IO.File]::WriteAllText("$prefix/licenses/source-commit.txt", "$commit`n")
-[IO.File]::WriteAllText("$prefix/licenses/changes.diff", '')
+[IO.File]::WriteAllText("$prefix/licenses/source-tree.txt", "$tree`n")
 Write-Host "LGPL shared FFmpeg installed at $prefix"

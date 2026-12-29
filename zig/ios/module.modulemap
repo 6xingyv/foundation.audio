@@ -1,0 +1,5 @@
+module CFoundationAudio {
+    header "foundation_audio.h"
+    header "foundation_audio_ios.h"
+    export *
+}

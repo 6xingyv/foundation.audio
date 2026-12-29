@@ -2,8 +2,11 @@ const std = @import("std");
 const Decoder = @import("nodes/decoder.zig").Decoder;
 const c = @import("nodes/decoder.zig").c;
 pub const magic: u32 = 0x3144464d;
-pub fn fromJson(allocator: std.mem.Allocator, value: std.json.Value, cover: []const u8) ![]u8 {
-    if (value != .object or cover.len > 16 * 1024 * 1024) return error.InvalidMetadata;
+const max_cover_size = 16 * 1024 * 1024;
+
+pub fn fromJson(allocator: std.mem.Allocator, value: std.json.Value, cover_bytes: []const u8) ![]u8 {
+    if (value != .object) return error.InvalidMetadata;
+    const cover = boundedCover(cover_bytes);
     var output: std.ArrayList(u8) = .empty;
     errdefer output.deinit(allocator);
     try number(&output, allocator, magic);
@@ -33,6 +36,10 @@ pub fn fromJson(allocator: std.mem.Allocator, value: std.json.Value, cover: []co
     try output.appendSlice(allocator, cover);
     return output.toOwnedSlice(allocator);
 }
+fn boundedCover(cover: []const u8) []const u8 {
+    return if (cover.len <= max_cover_size) cover else &.{};
+}
+
 fn number(output: *std.ArrayList(u8), allocator: std.mem.Allocator, value: u32) !void {
     var bytes: [4]u8 = undefined;
     std.mem.writeInt(u32, &bytes, value, .little);
@@ -81,8 +88,7 @@ pub fn wire(allocator: std.mem.Allocator, source: *Decoder) ![]u8 {
     try string(&output, allocator, "duration");
     var duration: [64]u8 = undefined;
     try string(&output, allocator, try std.fmt.bufPrint(&duration, "{d}.{d:0>3}", .{ source.duration_ms / 1000, source.duration_ms % 1000 }));
-    const cover = source.cover() orelse &.{};
-    if (cover.len > 16 * 1024 * 1024) return error.CoverTooLarge;
+    const cover = boundedCover(source.cover() orelse &.{});
     try number(&output, allocator, @intCast(cover.len));
     try output.appendSlice(allocator, cover);
     return output.toOwnedSlice(allocator);

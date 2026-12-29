@@ -35,3 +35,6 @@ android/app/src/main/assets/yamnet.tflite
 /mobile_gpu_vocal_suppression/data/targets-v3/
 /mobile_gpu_vocal_suppression/runs/
 **/__pycache__/
+
+# Private standards assets are never added to the repository.
+/.local-assets/

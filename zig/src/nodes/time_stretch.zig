@@ -62,6 +62,16 @@ pub const Cursor = struct {
     }
 
     pub fn next(self: *Cursor, reader: anytype, hop_frames: usize, tempo: f32, pitch: f32) !?Stereo {
+        if (hop_frames == 0 or hop_frames > size / 4 or
+            !std.math.isFinite(tempo) or tempo <= 0 or
+            !std.math.isFinite(pitch) or pitch <= 0)
+            return error.InvalidTimeStretch;
+        const span = @as(f64, @floatFromInt(hop_frames)) *
+            @max(2 * @as(f64, pitch) + 1, @as(f64, tempo) + @as(f64, pitch) + 1);
+        if (span + 2 > size or !std.math.isFinite(self.media) or
+            self.media < 0 or self.media + span >= @as(f64, @floatFromInt(std.math.maxInt(i64))))
+            return error.TimeStretchOutsideHistory;
+        if (self.hop != 0 and self.hop != hop_frames) self.clearPitchGrains();
         if (tempo == 1 and pitch == 1 and self.grain == null and self.previous == null) {
             const sample = try self.read(reader, self.media) orelse return null;
             self.media += 1;
@@ -94,6 +104,20 @@ pub const Cursor = struct {
         return result;
     }
 
+    /// Read the unpitched signal at the exact media timeline, without
+    /// advancing it. This lets a caller ramp between dry and pitched sound
+    /// while using one decoder and one set of lookahead samples.
+    pub fn peekNominal(self: *Cursor, reader: anytype) !?Stereo {
+        return self.read(reader, self.media);
+    }
+
+    pub fn clearPitchGrains(self: *Cursor) void {
+        self.grain = null;
+        self.previous = null;
+        self.phase = 0;
+        self.hop = 0;
+    }
+
     fn alignGrain(self: *Cursor, reader: anytype, hop_frames: usize, tempo: f32, pitch: f32) !f64 {
         const previous = self.previous orelse return self.media;
         const hop: f64 = @floatFromInt(hop_frames);
@@ -102,7 +126,7 @@ pub const Cursor = struct {
         // At unity keep reading from the phase already established by the
         // stretch. Promotion uses this cursor rather than snapping to nominal.
         if (tempo == pitch and previous.pitch == pitch) return reference;
-        const radius: i32 = @intFromFloat(hop / 2);
+        const radius: i32 = @max(1, @as(i32, @intFromFloat(hop / 2)));
         // Start grains on actual samples at native pitch. Fractional reads
         // during every splice would attenuate high frequencies.
         const nominal = @round(self.media);

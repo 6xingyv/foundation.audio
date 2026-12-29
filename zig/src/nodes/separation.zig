@@ -26,6 +26,7 @@ pub const Model = extern struct {
 pub const Separator = struct {
     a: std.mem.Allocator,
     model: Model,
+    vocal_only: bool = false,
     window: [fft_size]f32,
     scratch: [fft_size]Complex = undefined,
     history: [fft_size]Stereo = @splat(.{ 0, 0 }),
@@ -45,12 +46,11 @@ pub const Separator = struct {
         return self;
     }
 
-    pub fn kernel(self: *Separator, sleep: *const fn () void) asynchronous.Kernel {
+    pub fn kernel(self: *Separator) asynchronous.Kernel {
         return .{
             .context = self,
             .process = process,
             .close = close,
-            .sleep = sleep,
             .chunk_frames = frames,
             .lookbehind_frames = lookbehind,
         };
@@ -86,6 +86,7 @@ pub const Separator = struct {
         for (0..windows) |window| {
             for (&self.norm, &self.window) |*norm, w| norm.* += w * w;
             for (&self.accumulation, 0..) |*out, stem| {
+                if (self.vocal_only and stem != 0) break;
                 for (0..2) |channel| {
                     const offset = (window * 4 * asynchronous.stems + 4 * stem + 2 * channel) * (fft_size / 2);
                     self.scratch[0] = .init(self.predictions[offset], 0);

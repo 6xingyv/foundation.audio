@@ -1,0 +1,2 @@
+third_party/ffmpeg-joc-skip-fields.patch text eol=lf
+tools/build-ffmpeg-android.sh text eol=lf

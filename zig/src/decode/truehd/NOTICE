@@ -1,0 +1,30 @@
+TrueHD / OAMD bitstream syntax implementation for foundation.audio
+
+Upstream NOTICE:
+truehdd, including the truehd and oamd components
+Copyright 2025-2026 Rainbaby
+truehdd and truehd: https://github.com/truehdd/truehdd
+oamd: https://github.com/truehdd/oamd
+
+Modified for foundation.audio: bounded Zig FBA parsers, predictor and matrix
+state, dependency selection, sample-accurate OAMD and trim handling. The native
+graph integration and FFmpeg packet/seek adapter are not upstream Rust code.
+See LICENSE-APACHE and LICENSE-LIBTRUEHD in this directory.
+
+These Zig decoder modules contain Zig adaptations of the format handling in:
+* truehdd/truehdd (truehd crate), commit e004cb7965c6d8ac79a3a59484650f8f789291d9.
+  Copyright 2025–2026 Rainbaby and the truehdd contributors.
+  https://github.com/truehdd/truehdd — Apache License 2.0.
+* truehdd/oamd, commit 55d8679e4431f97a2819edd70d6470bdfa7e404b.
+  Copyright Rainbaby and the oamd contributors.
+  https://github.com/truehdd/oamd — Apache License 2.0.
+
+The OAMD sample-offset handling was cross-checked against ETSI TS 103 420
+clause 5.3 and LibTrueHD 75d2090039f09a52ac7bcc81e78fb2dafb1371af.
+https://github.com/superuser404notfound/LibTrueHD — MIT.
+Copyright (c) 2026 Quick104.
+Copyright (c) 2026 Vincent Herbst (packaging changes since 2.0.0).
+
+These Zig adaptations retain the attributed upstream licenses for borrowed
+implementation details. No Rust binary, Dolby fixture, or proprietary key is
+bundled. Source licenses do not establish a codec patent grant or certification.

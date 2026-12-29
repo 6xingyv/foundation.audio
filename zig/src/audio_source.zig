@@ -1,5 +1,6 @@
 const std = @import("std");
 const c = @import("c.zig").api;
+const control = @import("engine_control.zig");
 
 pub const Source = extern struct {
     context: ?*anyopaque,
@@ -19,6 +20,8 @@ pub const Input = struct {
 
     pub fn read(context: ?*anyopaque, bytes: [*c]u8, count: c_int) callconv(.c) c_int {
         const self: *Input = @ptrCast(@alignCast(context.?));
+        control.enterCallback();
+        defer control.leaveCallback();
         const n = self.source.read_at.?(self.source.context, self.position, bytes, count);
         if (n == 0) return c.AVERROR_EOF;
         if (n < 0 or n > count) return -c.EIO;
@@ -28,6 +31,8 @@ pub const Input = struct {
 
     pub fn seek(context: ?*anyopaque, offset: i64, whence: c_int) callconv(.c) i64 {
         const self: *Input = @ptrCast(@alignCast(context.?));
+        control.enterCallback();
+        defer control.leaveCallback();
         const mode = whence & ~@as(c_int, c.AVSEEK_FORCE);
         const base: i64 = switch (mode) {
             c.AVSEEK_SIZE => return self.source.get_size.?(self.source.context),
